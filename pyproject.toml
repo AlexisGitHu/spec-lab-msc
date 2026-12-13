@@ -1,0 +1,38 @@
+[project]
+name = "speclab"
+version = "0.1.0"
+description = "101_SpecLab: asistente conversacional que genera un PRD y un documento técnico con LangChain, Pydantic, ChromaDB (RAG) y Streamlit."
+readme = "README.md"
+requires-python = "==3.13.18"
+license = { text = "MIT" }
+dependencies = [
+    "streamlit==1.68.0",
+    "langchain-core==1.9.4",
+    "langchain-community==0.4.2",
+    "langchain-text-splitters==1.2.0",
+    "langchain-openai==1.8.9",
+    "langchain-chroma==1.2.0",
+    "chromadb==1.5.9",
+    "unstructured[md]==0.27.39",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+    "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
+]
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.7",
+]
+
+[tool.uv]
+# Proyecto de aplicación: no se empaqueta ni se publica.
+package = false
+# Versión de uv con la que se mantiene el proyecto (ver install.sh).
+required-version = "==0.13.13"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
