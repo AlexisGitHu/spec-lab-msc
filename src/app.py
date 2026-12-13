@@ -26,6 +26,8 @@ from cadenas import (
     EventoFuentes,
     EventoTexto,
     a_mensajes_langchain,
+    actualizar_documento_tecnico,
+    actualizar_prd,
     cerrar_respuesta,
     cerrar_resumen,
     crear_llm,
@@ -33,6 +35,7 @@ from cadenas import (
     extraer_tecnologias,
     formatear_preferencias,
     formatear_referencias,
+    formatear_resumen_cambios,
     generar_documento_tecnico,
     generar_prd,
     listar_modelos,
@@ -41,6 +44,7 @@ from cadenas import (
     resumir_etapa_stream,
 )
 from entorno import configurar_registro
+from esquemas import DocumentoTecnico, ResumenCambios
 from exportadores import documento_tecnico_a_markdown, historias_a_csv, prd_a_markdown
 from fases import (
     FASE_FINALIZADO,
@@ -198,6 +202,8 @@ def iniciar_estado() -> None:
         "cache_rag": {},
         "prd": None,
         "prd_markdown": None,
+        "indice_prd": 0,
+        "indice_documento": 0,
         "documento_tecnico": None,
         "documento_tecnico_markdown": None,
         "historias_csv": None,
@@ -535,22 +541,49 @@ def registrar_respuesta(
             st.session_state.documento_tecnico_pendiente = True
 
 
-def generar_prd_guardado(
-    historial: list[BaseMessage], llm: BaseChatModel, verbo: str = "generado"
-) -> None:
-    """Genera el PRD con la conversación y guarda la versión nueva. Si falla, lanza el error."""
-    with st.spinner("Generando el PRD..."):
-        prd = generar_prd(historial, llm)
-        prd_markdown = prd_a_markdown(prd)
-        csv_historias = historias_a_csv(prd)
+def generar_prd_guardado(historial: list[BaseMessage], llm: BaseChatModel) -> None:
+    """Genera el PRD o, si ya existe, lo actualiza con los mensajes nuevos. Si falla, lanza.
+
+    La primera generación es completa. Después solo se aplican los cambios del plan; si el
+    resultado no valida, la actualización regenera el PRD a partir de la versión anterior.
+    """
+    anterior = st.session_state.prd
+    resumen: ResumenCambios | None = None
+    if anterior is None:
+        with st.spinner("Generando el PRD..."):
+            prd = generar_prd(historial, llm)
+    else:
+        nuevos = a_mensajes_langchain(
+            st.session_state.mensajes[st.session_state.indice_prd :]
+        )
+        with st.status("Identificando cambios...") as progreso:
+            prd, resumen = actualizar_prd(
+                anterior,
+                nuevos,
+                historial,
+                llm,
+                progreso=lambda texto: progreso.update(label=texto),
+            )
+            progreso.update(label="PRD actualizado", state="complete", expanded=False)
+    prd_markdown = prd_a_markdown(prd)
+    csv_historias = historias_a_csv(prd)
     st.session_state.prd = prd
     st.session_state.prd_markdown = prd_markdown
     st.session_state.historias_csv = csv_historias
     st.session_state.prd_pendiente = False
-    if st.session_state.documento_tecnico is not None:
+    hubo_cambios = resumen is None or resumen.hay_cambios()
+    if st.session_state.documento_tecnico is not None and hubo_cambios:
         st.session_state.documento_tecnico_obsoleto = True
-    agregar_mensaje_asistente(f"He {verbo} `PRD.md`.", st.session_state.fase)
-    logger.info("PRD generado y guardado")
+    if resumen is None:
+        mensaje = "He generado `PRD.md`."
+    elif not resumen.hay_cambios():
+        mensaje = "`PRD.md` no cambia: no se ha detectado nada que modificar."
+    else:
+        mensaje = "He actualizado `PRD.md`.\n\n" + formatear_resumen_cambios(resumen)
+    agregar_mensaje_asistente(mensaje, st.session_state.fase)
+    # Tras el mensaje de confirmación: lo que llega después será lo nuevo en la próxima vez.
+    st.session_state.indice_prd = len(st.session_state.mensajes)
+    logger.info("PRD guardado: generado=%s", resumen is None)
 
 
 def _consultas_tecnicas(
@@ -600,15 +633,27 @@ def texto_documentos_consultados(
     return "\n\n**Documentos consultados por tecnología:**\n" + "\n".join(lineas)
 
 
-def generar_documento_guardado(llm: BaseChatModel, verbo: str = "generado") -> None:
-    """Genera el documento técnico con el corpus y guarda la versión nueva. Si falla, lanza."""
+def generar_documento_guardado(llm: BaseChatModel) -> None:
+    """Genera el documento técnico o, si ya existe, lo actualiza con los mensajes nuevos.
+
+    La extracción, las consultas, el presupuesto y la recuperación del corpus son las mismas en
+    ambos casos; las búsquedas repetidas salen de la caché. La primera generación es completa.
+    Después solo se aplican los cambios del plan (ver actualizar_documento_tecnico). Si falla,
+    lanza.
+    """
     prd_markdown = str(st.session_state.prd_markdown or "")
     preferencias = formatear_preferencias(st.session_state.preferencias_tecnicas)
+    anterior: DocumentoTecnico | None = st.session_state.documento_tecnico
     if not asegurar_base_documental(reintentar=True):
         raise ErrorBaseDocumental(
             MENSAJE_SIN_BASE.format(motivo=st.session_state.aviso_base or "")
         )
-    with st.status("Generando el documento técnico...", expanded=True) as estado:
+    etiqueta = (
+        "Generando el documento técnico..."
+        if anterior is None
+        else "Actualizando el documento técnico..."
+    )
+    with st.status(etiqueta, expanded=True) as estado:
         consultas = _consultas_tecnicas(prd_markdown, llm, estado)
         prompt_fijo = "\n".join(
             str(m.content)
@@ -631,15 +676,32 @@ def generar_documento_guardado(llm: BaseChatModel, verbo: str = "generado") -> N
             f"Contexto: {recuperacion.fragmentos} fragmentos de {len(recuperacion.fuentes)} "
             f"ficheros del corpus dentro de una ventana de {ventana} tokens."
         )
-        estado.write("Redactando el documento técnico...")
-        documento = generar_documento_tecnico(
-            prd_markdown,
-            preferencias,
-            recuperacion.contexto,
-            llm,
-            fuentes_validas=recuperacion.fuentes,
-            temas_sin_cobertura=recuperacion.temas_sin_cobertura,
-        )
+        resumen: ResumenCambios | None = None
+        if anterior is None:
+            estado.write("Redactando el documento técnico...")
+            documento = generar_documento_tecnico(
+                prd_markdown,
+                preferencias,
+                recuperacion.contexto,
+                llm,
+                fuentes_validas=recuperacion.fuentes,
+                temas_sin_cobertura=recuperacion.temas_sin_cobertura,
+            )
+        else:
+            nuevos = a_mensajes_langchain(
+                st.session_state.mensajes[st.session_state.indice_documento :]
+            )
+            documento, resumen = actualizar_documento_tecnico(
+                anterior,
+                nuevos,
+                prd_markdown,
+                preferencias,
+                recuperacion.contexto,
+                llm,
+                recuperacion.fuentes,
+                recuperacion.temas_sin_cobertura,
+                progreso=lambda texto: estado.update(label=texto),
+            )
         markdown = documento_tecnico_a_markdown(documento)
         estado.update(
             label="Documento técnico generado", state="complete", expanded=False
@@ -650,11 +712,24 @@ def generar_documento_guardado(llm: BaseChatModel, verbo: str = "generado") -> N
     st.session_state.ultima_recuperacion = _ultima_recuperacion(recuperacion)
     st.session_state.documento_tecnico_pendiente = False
     st.session_state.documento_tecnico_obsoleto = False
-    mensaje = f"He {verbo} `documento_tecnico.md`." + texto_documentos_consultados(
+    if resumen is None:
+        mensaje = "He generado `documento_tecnico.md`."
+    elif not resumen.hay_cambios():
+        mensaje = (
+            "`documento_tecnico.md` no cambia: no se ha detectado nada que modificar."
+        )
+    else:
+        mensaje = (
+            "He actualizado `documento_tecnico.md`.\n\n"
+            + formatear_resumen_cambios(resumen, "el documento técnico")
+        )
+    mensaje += texto_documentos_consultados(
         recuperacion.fuentes_por_tema, recuperacion.temas_sin_cobertura
     )
     agregar_mensaje_asistente(mensaje, st.session_state.fase)
-    logger.info("Documento técnico generado y guardado")
+    # Tras el mensaje de confirmación: lo que llega después será lo nuevo en la próxima vez.
+    st.session_state.indice_documento = len(st.session_state.mensajes)
+    logger.info("Documento técnico guardado: generado=%s", resumen is None)
 
 
 def ejecutar_accion(
@@ -687,7 +762,7 @@ def actualizar_prd_accion(llm: BaseChatModel | None) -> None:
         return
     historial = a_mensajes_langchain(st.session_state.mensajes)
     exito = ejecutar_accion(
-        lambda: generar_prd_guardado(historial, llm, "actualizado"),
+        lambda: generar_prd_guardado(historial, llm),
         "No se ha generado el PRD.",
         MENSAJE_PRD_INESPERADO,
     )
@@ -707,7 +782,7 @@ def actualizar_documento_accion(llm: BaseChatModel | None) -> None:
         st.rerun()
         return
     exito = ejecutar_accion(
-        lambda: generar_documento_guardado(llm, "actualizado"),
+        lambda: generar_documento_guardado(llm),
         "No se ha generado el documento técnico.",
         MENSAJE_DOCUMENTO_INESPERADO,
     )

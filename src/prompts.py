@@ -147,6 +147,26 @@ MENSAJE_CORRECCION = (
     "Corrígela y devuelve solo datos válidos según el esquema."
 )
 
+REGLAS_CALIDAD_PRD = (
+    "GRANULARIDAD (no condenses):\n"
+    "- Casos de uso: uno por cada objetivo distinto que un actor consigue con el sistema. "
+    "No agrupes en un mismo caso de uso funcionalidades con actores, permisos u objetivos "
+    "diferentes (por ejemplo, gestionar contenido propio y moderar contenido ajeno son "
+    "casos distintos). Los casos de uso siguen siendo una tabla breve, sin flujos "
+    "detallados.\n"
+    "- Historias de usuario: varias por caso de uso cuando el caso incluye más de una "
+    "acción. Cada historia describe UNA sola capacidad pequeña, implementable y "
+    "comprobable por separado: separa crear, consultar, modificar y eliminar; separa las "
+    "variantes por rol o permiso; separa los límites, validaciones y notificaciones "
+    "relevantes. Evita historias con «y» que unan dos capacidades distintas.\n"
+    "- Todo caso de uso tiene al menos una historia, y cada funcionalidad confirmada en "
+    "la conversación aparece en alguna historia.\n"
+    "- Criterios de aceptación: entre 3 y 6 por historia, concretos y verificables, "
+    "incluyendo el caso correcto y al menos un caso de error, límite o permiso denegado "
+    "cuando aplique. Usa los valores concretos acordados (cantidades, límites, roles).\n"
+    "- Objetivos: resultados medibles o comprobables del producto, uno por línea.\n\n"
+)
+
 PRD_PROMPT = ChatPromptTemplate.from_messages(
     [
         (
@@ -157,24 +177,8 @@ PRD_PROMPT = ChatPromptTemplate.from_messages(
             "usuario. No inventes requisitos: lo que el usuario no haya confirmado se trata como "
             "pendiente, nunca como decisión. Si el usuario corrigió algo antes, usa la versión "
             "corregida.\n\n"
-            "GRANULARIDAD (no condenses):\n"
-            "- Casos de uso: uno por cada objetivo distinto que un actor consigue con el sistema. "
-            "No agrupes en un mismo caso de uso funcionalidades con actores, permisos u objetivos "
-            "diferentes (por ejemplo, gestionar contenido propio y moderar contenido ajeno son "
-            "casos distintos). Los casos de uso siguen siendo una tabla breve, sin flujos "
-            "detallados.\n"
-            "- Historias de usuario: varias por caso de uso cuando el caso incluye más de una "
-            "acción. Cada historia describe UNA sola capacidad pequeña, implementable y "
-            "comprobable por separado: separa crear, consultar, modificar y eliminar; separa las "
-            "variantes por rol o permiso; separa los límites, validaciones y notificaciones "
-            "relevantes. Evita historias con «y» que unan dos capacidades distintas.\n"
-            "- Todo caso de uso tiene al menos una historia, y cada funcionalidad confirmada en "
-            "la conversación aparece en alguna historia.\n"
-            "- Criterios de aceptación: entre 3 y 6 por historia, concretos y verificables, "
-            "incluyendo el caso correcto y al menos un caso de error, límite o permiso denegado "
-            "cuando aplique. Usa los valores concretos acordados (cantidades, límites, roles).\n"
-            "- Objetivos: resultados medibles o comprobables del producto, uno por línea.\n\n"
-            "Genera identificadores consecutivos CU-01, CU-02 y HU-01, HU-02, ordenando las "
+            + REGLAS_CALIDAD_PRD
+            + "Genera identificadores consecutivos CU-01, CU-02 y HU-01, HU-02, ordenando las "
             "historias según su caso de uso. Cada historia sigue la fórmula «Como ..., quiero "
             "..., para ...». Rellena aspectos_pendientes con todo lo que no se definió en la "
             "conversación, sin darlo por confirmado.",
@@ -182,6 +186,19 @@ PRD_PROMPT = ChatPromptTemplate.from_messages(
         MessagesPlaceholder("historial"),
         ("human", "Genera el PRD con la información acordada."),
     ]
+)
+
+REGLAS_FUENTES_DOCUMENTO = (
+    "Las tecnologías marcadas «SIN INFORMACIÓN ESPECÍFICA EN EL CORPUS» deben aparecer en "
+    "informacion_insuficiente, y su justificación no puede atribuirse al corpus: explica "
+    "que la elección se basa en las preferencias del usuario o en tu criterio. No "
+    "atribuyas al corpus ninguna afirmación que no aparezca en los fragmentos. En fuentes "
+    "incluye solo la ruta exacta de la marca [Fuente: ...], sin la sección ni otros "
+    "textos, sin modificarla. "
+)
+REGLAS_ESTADO_DOCUMENTO = (
+    "En el campo estado de cada tecnología usa solo: «confirmada» si el usuario la decidió en "
+    "la conversación, «propuesta» si la recomiendas tú, o «pendiente» si todavía falta decidir. "
 )
 
 DOCUMENTO_TECNICO_PROMPT = ChatPromptTemplate.from_messages(
@@ -192,16 +209,10 @@ DOCUMENTO_TECNICO_PROMPT = ChatPromptTemplate.from_messages(
             "español de España. El contexto documental empieza con el bloque «Tecnologías y "
             "fuentes consultadas», seguido de fragmentos del corpus agrupados por fichero bajo "
             "marcas [Fuente: ruta], y cada fragmento va precedido de su «Sección:». Usa ese "
-            "contexto exclusivamente como fuente técnica. Las tecnologías "
-            "marcadas «SIN INFORMACIÓN ESPECÍFICA EN EL CORPUS» deben aparecer en "
-            "informacion_insuficiente, y su justificación no puede atribuirse al corpus: explica "
-            "que la elección se basa en las preferencias del usuario o en tu criterio. No "
-            "atribuyas al corpus ninguna afirmación que no aparezca en los fragmentos. En fuentes "
-            "incluye solo la ruta exacta de la marca [Fuente: ...], sin la sección ni otros "
-            "textos, sin modificarla. En el campo estado de cada tecnología usa solo: "
-            "«confirmada» si el usuario la decidió en la conversación, «propuesta» si la "
-            "recomiendas tú, o "
-            "«pendiente» si todavía falta decidir. Las preferencias llegan como pares de pregunta "
+            "contexto exclusivamente como fuente técnica. "
+            + REGLAS_FUENTES_DOCUMENTO
+            + REGLAS_ESTADO_DOCUMENTO
+            + "Las preferencias llegan como pares de pregunta "
             "del asistente y respuesta del usuario: interpreta cada respuesta junto con su "
             "pregunta. Distingue las decisiones confirmadas, las recomendaciones y lo pendiente. "
             "Si el contexto no cubre algún tema, recógelo en informacion_insuficiente y en "
@@ -247,6 +258,191 @@ EXTRAER_TECNOLOGIAS_PROMPT = ChatPromptTemplate.from_messages(
         (
             "human",
             "PRD:\n{prd}\n\nPreferencias técnicas (pares de pregunta y respuesta):\n{preferencias}",
+        ),
+    ]
+)
+
+
+PLAN_CAMBIOS_PRD_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Eres SpecLab, un asistente para definir productos de software. Escribe en español de "
+            "España. Tu tarea es identificar qué casos de uso, historias y secciones del PRD "
+            "actual hay que añadir, modificar o eliminar para reflejar los mensajes nuevos de la "
+            "conversación, que son los que siguen a la última generación del PRD.\n\n"
+            "PRD actual (JSON):\n{prd_actual}\n\n"
+            "Reglas:\n"
+            "- Identifica solo los cambios que esos mensajes implican sobre el PRD actual; no "
+            "propongas cambios que no se deriven de ellos. Lo no confirmado es pendiente, nunca "
+            "una decisión.\n"
+            "- Para cada cambio indica la acción (añadir, modificar o eliminar), el tipo "
+            "(caso_uso, historia, introduccion, objetivos o aspectos_pendientes), el identificador "
+            "y un motivo breve.\n"
+            "- Si un caso de uso se elimina, elimina o modifica también sus historias.\n"
+            "- Nunca inventes identificadores existentes: usa solo los que aparecen en el PRD "
+            "actual.\n"
+            "- Para los elementos nuevos usa referencias provisionales nueva_1, nueva_2... Una "
+            "historia nueva puede apuntar a un caso de uso nuevo usando su referencia.\n"
+            "- Las secciones introduccion, objetivos y aspectos_pendientes llevan identificador "
+            "vacío.\n"
+            "- Si los mensajes nuevos no cambian el PRD, devuelve la lista de cambios vacía.\n"
+            "Devuelve solo datos del esquema.",
+        ),
+        MessagesPlaceholder("historial"),
+        ("human", "Identifica los cambios del PRD a partir de los mensajes nuevos."),
+    ]
+)
+
+REDACCION_PRD_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Eres SpecLab, un asistente para definir productos de software. Escribe en español de "
+            "España. Redacta SOLO los elementos indicados en el plan de cambios; el resto del PRD "
+            "no se reescribe.\n\n"
+            "PRD actual (JSON):\n{prd_actual}\n\n"
+            "Plan de cambios:\n{plan}\n\n"
+            + REGLAS_CALIDAD_PRD
+            + "Reglas de redacción:\n"
+            "- Para modificar, conserva el identificador existente.\n"
+            "- Para añadir, usa como identificador la referencia provisional del plan (nueva_1). "
+            "No asignes números CU-NN ni HU-NN: lo hace la aplicación.\n"
+            "- Cada historia nueva o modificada apunta a un caso de uso existente (CU-NN) o al "
+            "caso de uso nuevo del plan, con su referencia provisional.\n"
+            "- Cada historia sigue la fórmula «Como ..., quiero ..., para ...» y tiene entre 3 y 6 "
+            "criterios verificables.\n"
+            "- Mantén la coherencia con el resto del PRD, que se conserva tal cual.\n"
+            "- Introducción, objetivos y aspectos pendientes solo si el plan los incluye; una "
+            "lista vacía significa sin cambios.\n"
+            "Devuelve solo datos del esquema.",
+        ),
+        MessagesPlaceholder("historial"),
+        ("human", "Redacta los elementos del plan de cambios."),
+    ]
+)
+
+PRD_DESDE_ANTERIOR_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Genera el PRD completo a partir de la versión anterior y de la conversación completa. "
+            "Escribe en español de España. Devuelve únicamente datos que cumplan el esquema "
+            "indicado. Usa exactamente los cuatro bloques previstos: introducción, objetivos, "
+            "casos de uso e historias de usuario.\n\n"
+            "Versión anterior del PRD (JSON):\n{prd_actual}\n\n"
+            "Conserva literalmente los casos de uso e historias no afectados por la conversación, "
+            "con sus identificadores y textos. Modifica solo lo afectado y numera lo nuevo con los "
+            "siguientes números libres. No inventes requisitos: lo que el usuario no haya "
+            "confirmado se trata como pendiente, nunca como decisión.\n\n"
+            + REGLAS_CALIDAD_PRD
+            + "Cada historia sigue la fórmula «Como ..., quiero ..., para ...». Rellena "
+            "aspectos_pendientes con todo lo que no se definió en la conversación, sin darlo por "
+            "confirmado.",
+        ),
+        MessagesPlaceholder("historial"),
+        ("human", "Genera el PRD completo con la información acordada."),
+    ]
+)
+
+
+PLAN_CAMBIOS_DOCUMENTO_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Eres SpecLab, un asistente para definir productos de software. Escribe en español de "
+            "España. Tu tarea es identificar qué tecnologías del documento técnico actual hay que "
+            "añadir, modificar o eliminar, y qué secciones hay que modificar, para reflejar los "
+            "mensajes nuevos de la conversación, que son los que siguen a la última generación del "
+            "documento técnico.\n\n"
+            "Documento técnico actual (JSON):\n{documento_actual}\n\n"
+            "PRD actual (Markdown):\n{prd}\n\n"
+            "Reglas:\n"
+            "- Identifica solo los cambios que esos mensajes implican sobre el documento. Si el "
+            "PRD "
+            "ha cambiado respecto a lo que dice el documento, considera también esos cambios del "
+            "PRD y las tecnologías, reglas o decisiones que afectan. Lo no confirmado es "
+            "pendiente, nunca una decisión.\n"
+            "- Para cada cambio indica la acción (añadir, modificar o eliminar), el tipo "
+            "(tecnologia, contexto_restricciones, organizacion_integracion, reglas_desarrollo o "
+            "decisiones_pendientes), el identificador y un motivo breve.\n"
+            "- Las tecnologías se identifican por su nombre tal como aparece en el documento "
+            "actual. Para añadir, usa un nombre que no exista ya en el documento.\n"
+            "- Las secciones contexto_restricciones, organizacion_integracion, reglas_desarrollo y "
+            "decisiones_pendientes solo admiten modificar, y llevan identificador vacío.\n"
+            "- Si un cambio de estado de una tecnología (confirmada, propuesta o pendiente) se "
+            "deduce de los mensajes, indícalo como modificar esa tecnología.\n"
+            "- No planifiques cambios en las fuentes: la aplicación las calcula.\n"
+            "- Si los mensajes nuevos y el PRD no cambian el documento, devuelve la lista de "
+            "cambios vacía.\n"
+            "Devuelve solo datos del esquema.",
+        ),
+        MessagesPlaceholder("historial"),
+        (
+            "human",
+            "Identifica los cambios del documento técnico a partir de los mensajes nuevos.",
+        ),
+    ]
+)
+
+REDACCION_DOCUMENTO_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Eres SpecLab, un asistente para definir productos de software. Escribe en español de "
+            "España. Redacta SOLO los elementos indicados en el plan de cambios; el resto del "
+            "documento técnico no se reescribe.\n\n"
+            "Documento técnico actual (JSON):\n{documento_actual}\n\n"
+            "Plan de cambios:\n{plan}\n\n"
+            "PRD actual (Markdown):\n{prd}\n\n"
+            "Contexto técnico recuperado (fragmentos del corpus con marcas [Fuente: ruta]):\n"
+            "{contexto}\n\n"
+            + REGLAS_FUENTES_DOCUMENTO
+            + REGLAS_ESTADO_DOCUMENTO
+            + "Reglas de redacción:\n"
+            "- Para modificar o añadir una tecnología, devuelve su elemento completo con el mismo "
+            "nombre que indica el plan. No devuelvas elementos para las eliminaciones.\n"
+            "- Las secciones solo si el plan las incluye: el texto completo nuevo en "
+            "contexto_restricciones_nuevo y organizacion_integracion_nueva; la lista completa en "
+            "reglas_desarrollo_nuevas y decisiones_pendientes_nuevas. Una cadena o lista vacía "
+            "significa sin cambios.\n"
+            "- Cuando el plan modifica las reglas de desarrollo, la lista sustituye a la anterior "
+            "completa: incluye también las reglas que se mantienen.\n"
+            "- En fuentes_nuevas incluye solo rutas de las marcas [Fuente: ...] del contexto que "
+            "sustentan lo redactado; no repitas las fuentes que ya tiene el documento.\n"
+            "- Mantén la coherencia con el resto del documento, que se conserva tal cual.\n"
+            "Devuelve solo datos del esquema.",
+        ),
+        MessagesPlaceholder("historial"),
+        ("human", "Redacta los elementos del plan de cambios del documento técnico."),
+    ]
+)
+
+DOCUMENTO_DESDE_ANTERIOR_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Genera el documento técnico completo a partir de la versión anterior, del PRD actual "
+            "y del contexto recuperado. Escribe en español de España. Devuelve únicamente datos "
+            "que "
+            "cumplan el esquema indicado. Usa exactamente las cinco secciones previstas: contexto "
+            "y restricciones, tecnologías, organización e integración, reglas de desarrollo, y "
+            "fuentes con decisiones pendientes.\n\n"
+            "Versión anterior del documento técnico (JSON):\n{documento_actual}\n\n"
+            "PRD actual (Markdown):\n{prd}\n\n"
+            "Conserva literalmente las tecnologías, reglas y textos no afectados por el PRD ni por "
+            "las preferencias, con sus nombres. Modifica solo lo afectado y no inventes "
+            "decisiones: lo no confirmado es pendiente.\n\n"
+            + REGLAS_FUENTES_DOCUMENTO
+            + REGLAS_ESTADO_DOCUMENTO
+            + "Las preferencias llegan como pares de pregunta del asistente y respuesta del "
+            "usuario: interpreta cada respuesta junto con su pregunta.",
+        ),
+        (
+            "human",
+            "Preferencias y restricciones técnicas (pares de pregunta y respuesta):\n"
+            "{preferencias}\n\nContexto técnico recuperado:\n{contexto}\n\n"
+            "Genera el documento técnico completo con la información acordada.",
         ),
     ]
 )
