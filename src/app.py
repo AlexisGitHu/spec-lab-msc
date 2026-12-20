@@ -8,8 +8,11 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from html import escape
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import streamlit as st
 from langchain_core.language_models import BaseChatModel
@@ -26,6 +29,8 @@ from cadenas import (
     EventoFuentes,
     EventoTexto,
     a_mensajes_langchain,
+    actualizar_documento_tecnico,
+    actualizar_prd,
     cerrar_respuesta,
     cerrar_resumen,
     crear_llm,
@@ -33,6 +38,7 @@ from cadenas import (
     extraer_tecnologias,
     formatear_preferencias,
     formatear_referencias,
+    formatear_resumen_cambios,
     generar_documento_tecnico,
     generar_prd,
     listar_modelos,
@@ -41,6 +47,7 @@ from cadenas import (
     resumir_etapa_stream,
 )
 from entorno import configurar_registro
+from esquemas import DocumentoTecnico, ResumenCambios
 from exportadores import documento_tecnico_a_markdown, historias_a_csv, prd_a_markdown
 from fases import (
     FASE_FINALIZADO,
@@ -61,8 +68,10 @@ from rag import ErrorBaseDocumental
 configurar_registro()
 logger = logging.getLogger("app")
 
-LLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://localhost:8000/v1")
-LLM_API_KEY = os.getenv("VLLM_API_KEY", "EMPTY")
+OPENAI_BASE_URL_DEFAULT = "https://api.openai.com/v1"
+EMBEDDING_MODEL_DEFAULT = os.getenv(
+    "EMBEDDINGS_MODEL", "text-embedding-3-small"
+)
 MODELOS = [m.strip() for m in os.getenv("VLLM_MODEL", "").split(",") if m.strip()]
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.2"))
 
@@ -105,11 +114,11 @@ MENSAJE_DOCUMENTO_VIGENTE = (
     "Se habilita la última versión guardada de `documento_tecnico.md`."
 )
 MENSAJE_SIN_MODELO = (
-    "Configura la URL del servidor vLLM y el modelo en la barra lateral"
+    "Selecciona un modelo de chat disponible en la barra lateral"
 )
 MENSAJE_SIN_BASE = (
-    "No hay base documental y no se ha podido crear automáticamente: {motivo} Revisa que el "
-    "servidor de embeddings (EMBEDDINGS_BASE_URL) esté en marcha y vuelve a intentarlo."
+    "No se ha podido preparar la base documental: {motivo} Revisa la URL, la clave y el modelo "
+    "de embeddings y vuelve a intentarlo."
 )
 MENSAJE_ERROR_INESPERADO = (
     "Ha ocurrido un error inesperado. Consulta el registro (logs/speclab.log) para ver el "
@@ -129,33 +138,48 @@ MENSAJE_DOCUMENTO_INESPERADO = (
 )
 
 
+@dataclass
+class _EstadoIndexacion:
+    cerrojo: threading.Lock = field(default_factory=threading.Lock)
+    colecciones_listas: set[str] = field(default_factory=set)
+
+
 @st.cache_resource
-def _cerrojo_indexacion() -> threading.Lock:
-    """Cerrojo compartido por todas las sesiones para no indexar dos veces a la vez."""
-    return threading.Lock()
+def _estado_indexacion() -> _EstadoIndexacion:
+    """Estado compartido por todas las sesiones de este proceso de Streamlit."""
+    return _EstadoIndexacion()
 
 
 def asegurar_base_documental(reintentar: bool = False) -> bool:
-    """Comprueba que existe la base documental y, si no, indexa el corpus automáticamente.
+    """Construye la colección aislada de esta sesión una vez.
 
-    Se llama al iniciar la app. Si la indexación falla (por ejemplo, el servidor de embeddings
-    no responde), la app sigue funcionando: la conversación y el PRD no necesitan el corpus. No
-    se reintenta en cada interacción; solo al generar el documento técnico (reintentar=True).
+    Si falla la indexación, conserva el aviso para que la pantalla inicial permita reintentarlo.
     """
     estado = st.session_state
     if estado.base_lista:
         return True
     if estado.aviso_base and not reintentar:
         return False
-    with _cerrojo_indexacion():
-        if rag.existe_base():
+    nombre_coleccion = estado.coleccion_rag
+    if not nombre_coleccion or not estado.api_base_url or not estado.api_key:
+        estado.aviso_base = "Introduce la URL y la clave de OpenAI antes de indexar."
+        return False
+    indexacion = _estado_indexacion()
+    with indexacion.cerrojo:
+        if nombre_coleccion in indexacion.colecciones_listas:
             estado.base_lista, estado.aviso_base = True, None
             return True
         with st.status(
-            "Preparando la base documental: indexando el corpus..."
+            "Conectando con OpenAI e indexando el corpus..."
         ) as progreso:
             try:
-                indexar()
+                indexar(
+                    api_key=estado.api_key,
+                    base_url=estado.api_base_url,
+                    embedding_model=estado.embedding_model,
+                    query_instruction="",
+                    collection_name=nombre_coleccion,
+                )
             except (RuntimeError, ErrorBaseDocumental) as error:
                 logger.error(
                     "No se ha podido indexar el corpus automáticamente", exc_info=True
@@ -177,7 +201,8 @@ def asegurar_base_documental(reintentar: bool = False) -> bool:
             progreso.update(
                 label="Base documental lista", state="complete", expanded=False
             )
-    logger.info("Base documental creada automáticamente al iniciar")
+        indexacion.colecciones_listas.add(nombre_coleccion)
+    logger.info("Base documental creada para la sesión")
     estado.base_lista, estado.aviso_base = True, None
     return True
 
@@ -198,6 +223,8 @@ def iniciar_estado() -> None:
         "cache_rag": {},
         "prd": None,
         "prd_markdown": None,
+        "indice_prd": 0,
+        "indice_documento": 0,
         "documento_tecnico": None,
         "documento_tecnico_markdown": None,
         "historias_csv": None,
@@ -213,10 +240,94 @@ def iniciar_estado() -> None:
         "modelos_disponibles": [],
         "base_lista": False,
         "aviso_base": None,
+        "api_base_url": None,
+        "api_key": None,
+        "embedding_model": None,
+        "coleccion_rag": None,
+        "id_sesion_rag": uuid4().hex,
         "motivo_sin_llm": None,
     }
     for clave, valor in valores.items():
         st.session_state.setdefault(clave, valor)
+
+
+def validar_url_openai(valor: str) -> str | None:
+    """Acepta solo el endpoint HTTPS oficial para no enviar claves a hosts arbitrarios."""
+    try:
+        url = urlsplit(valor.strip())
+        puerto = url.port
+    except ValueError:
+        return None
+    if (
+        url.scheme != "https"
+        or url.hostname != "api.openai.com"
+        or puerto is not None
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or url.path.rstrip("/") not in ("", "/v1")
+    ):
+        return None
+    return "https://api.openai.com/v1"
+
+
+def solicitar_credenciales_openai() -> bool:
+    """Pide credenciales por sesión, indexa su colección y habilita el resto de la app."""
+    estado = st.session_state
+    if estado.base_lista and estado.api_base_url and estado.api_key:
+        return True
+
+    st.subheader("Conectar con OpenAI")
+    st.write(
+        "Introduce tus credenciales. Se usarán para indexar el corpus y, después, para el chat. "
+        "La clave solo se mantiene en esta sesión."
+    )
+    with st.form("configuracion_openai"):
+        url_ingresada = st.text_input(
+            "OpenAI API URL",
+            value=estado.api_base_url or OPENAI_BASE_URL_DEFAULT,
+            key="openai_url_inicial",
+        )
+        clave_ingresada = st.text_input(
+            "OpenAI API key",
+            value=estado.api_key or "",
+            type="password",
+            key="openai_clave_inicial",
+        )
+        modelo_embeddings = st.text_input(
+            "Embedding model",
+            value=estado.embedding_model or EMBEDDING_MODEL_DEFAULT,
+            key="openai_modelo_embeddings",
+            help="Model ID used to create and search this session's Chroma collection.",
+        )
+        enviado = st.form_submit_button("Conectar e indexar")
+
+    if enviado:
+        url_validada = validar_url_openai(url_ingresada)
+        if url_validada is None:
+            st.error("Usa la URL oficial https://api.openai.com/v1.")
+            return False
+        if not clave_ingresada.strip():
+            st.error("La clave de OpenAI no puede estar vacía.")
+            return False
+        if not modelo_embeddings.strip():
+            st.error("Indica el ID del modelo de embeddings.")
+            return False
+
+        estado.api_base_url = url_validada
+        estado.api_key = clave_ingresada.strip()
+        estado.embedding_model = modelo_embeddings.strip()
+        if not estado.coleccion_rag:
+            estado.coleccion_rag = rag.nombre_coleccion_sesion(
+                estado.id_sesion_rag
+            )
+        if asegurar_base_documental(reintentar=True):
+            st.rerun()
+        st.error(estado.aviso_base or "No se ha podido preparar la base documental.")
+    elif estado.aviso_base:
+        st.error(estado.aviso_base)
+    return False
 
 
 def estado_documento(documento: object, pendiente: bool, obsoleto: bool) -> str:
@@ -254,14 +365,12 @@ def ultima_pregunta_asistente() -> str:
     )
 
 
-def configurar_barra_lateral() -> BaseChatModel | None:
+def configurar_barra_lateral(url: str, clave: str) -> BaseChatModel | None:
     """Muestra la configuración, el estado de la sesión y devuelve el cliente del modelo."""
     with st.sidebar:
-        st.subheader("Modelo (vLLM)")
-        url = st.text_input("URL del servidor", value=LLM_BASE_URL, key="url_servidor")
-        clave = st.text_input(
-            "Clave de API", value=LLM_API_KEY, type="password", key="clave_servidor"
-        )
+        st.subheader("OpenAI")
+        st.text_input("URL", value=url, disabled=True)
+        st.text_input("API key", value=clave, type="password", disabled=True)
         if st.button("Consultar modelos"):
             try:
                 st.session_state.modelos_disponibles = listar_modelos(url, clave)
@@ -535,22 +644,49 @@ def registrar_respuesta(
             st.session_state.documento_tecnico_pendiente = True
 
 
-def generar_prd_guardado(
-    historial: list[BaseMessage], llm: BaseChatModel, verbo: str = "generado"
-) -> None:
-    """Genera el PRD con la conversación y guarda la versión nueva. Si falla, lanza el error."""
-    with st.spinner("Generando el PRD..."):
-        prd = generar_prd(historial, llm)
-        prd_markdown = prd_a_markdown(prd)
-        csv_historias = historias_a_csv(prd)
+def generar_prd_guardado(historial: list[BaseMessage], llm: BaseChatModel) -> None:
+    """Genera el PRD o, si ya existe, lo actualiza con los mensajes nuevos. Si falla, lanza.
+
+    La primera generación es completa. Después solo se aplican los cambios del plan; si el
+    resultado no valida, la actualización regenera el PRD a partir de la versión anterior.
+    """
+    anterior = st.session_state.prd
+    resumen: ResumenCambios | None = None
+    if anterior is None:
+        with st.spinner("Generando el PRD..."):
+            prd = generar_prd(historial, llm)
+    else:
+        nuevos = a_mensajes_langchain(
+            st.session_state.mensajes[st.session_state.indice_prd :]
+        )
+        with st.status("Identificando cambios...") as progreso:
+            prd, resumen = actualizar_prd(
+                anterior,
+                nuevos,
+                historial,
+                llm,
+                progreso=lambda texto: progreso.update(label=texto),
+            )
+            progreso.update(label="PRD actualizado", state="complete", expanded=False)
+    prd_markdown = prd_a_markdown(prd)
+    csv_historias = historias_a_csv(prd)
     st.session_state.prd = prd
     st.session_state.prd_markdown = prd_markdown
     st.session_state.historias_csv = csv_historias
     st.session_state.prd_pendiente = False
-    if st.session_state.documento_tecnico is not None:
+    hubo_cambios = resumen is None or resumen.hay_cambios()
+    if st.session_state.documento_tecnico is not None and hubo_cambios:
         st.session_state.documento_tecnico_obsoleto = True
-    agregar_mensaje_asistente(f"He {verbo} `PRD.md`.", st.session_state.fase)
-    logger.info("PRD generado y guardado")
+    if resumen is None:
+        mensaje = "He generado `PRD.md`."
+    elif not resumen.hay_cambios():
+        mensaje = "`PRD.md` no cambia: no se ha detectado nada que modificar."
+    else:
+        mensaje = "He actualizado `PRD.md`.\n\n" + formatear_resumen_cambios(resumen)
+    agregar_mensaje_asistente(mensaje, st.session_state.fase)
+    # Tras el mensaje de confirmación: lo que llega después será lo nuevo en la próxima vez.
+    st.session_state.indice_prd = len(st.session_state.mensajes)
+    logger.info("PRD guardado: generado=%s", resumen is None)
 
 
 def _consultas_tecnicas(
@@ -600,15 +736,27 @@ def texto_documentos_consultados(
     return "\n\n**Documentos consultados por tecnología:**\n" + "\n".join(lineas)
 
 
-def generar_documento_guardado(llm: BaseChatModel, verbo: str = "generado") -> None:
-    """Genera el documento técnico con el corpus y guarda la versión nueva. Si falla, lanza."""
+def generar_documento_guardado(llm: BaseChatModel) -> None:
+    """Genera el documento técnico o, si ya existe, lo actualiza con los mensajes nuevos.
+
+    La extracción, las consultas, el presupuesto y la recuperación del corpus son las mismas en
+    ambos casos; las búsquedas repetidas salen de la caché. La primera generación es completa.
+    Después solo se aplican los cambios del plan (ver actualizar_documento_tecnico). Si falla,
+    lanza.
+    """
     prd_markdown = str(st.session_state.prd_markdown or "")
     preferencias = formatear_preferencias(st.session_state.preferencias_tecnicas)
+    anterior: DocumentoTecnico | None = st.session_state.documento_tecnico
     if not asegurar_base_documental(reintentar=True):
         raise ErrorBaseDocumental(
             MENSAJE_SIN_BASE.format(motivo=st.session_state.aviso_base or "")
         )
-    with st.status("Generando el documento técnico...", expanded=True) as estado:
+    etiqueta = (
+        "Generando el documento técnico..."
+        if anterior is None
+        else "Actualizando el documento técnico..."
+    )
+    with st.status(etiqueta, expanded=True) as estado:
         consultas = _consultas_tecnicas(prd_markdown, llm, estado)
         prompt_fijo = "\n".join(
             str(m.content)
@@ -625,21 +773,45 @@ def generar_documento_guardado(llm: BaseChatModel, verbo: str = "generado") -> N
             )
         estado.write(f"Consultando el corpus ({len(consultas)} consultas)...")
         recuperacion = rag.recuperar_contexto(
-            consultas, cache=st.session_state.cache_rag, max_caracteres=max_caracteres
+            consultas,
+            api_key=st.session_state.api_key,
+            cache=st.session_state.cache_rag,
+            max_caracteres=max_caracteres,
+            base_url=st.session_state.api_base_url,
+            embedding_model=st.session_state.embedding_model,
+            query_instruction="",
+            collection_name=st.session_state.coleccion_rag,
         )
         estado.write(
             f"Contexto: {recuperacion.fragmentos} fragmentos de {len(recuperacion.fuentes)} "
             f"ficheros del corpus dentro de una ventana de {ventana} tokens."
         )
-        estado.write("Redactando el documento técnico...")
-        documento = generar_documento_tecnico(
-            prd_markdown,
-            preferencias,
-            recuperacion.contexto,
-            llm,
-            fuentes_validas=recuperacion.fuentes,
-            temas_sin_cobertura=recuperacion.temas_sin_cobertura,
-        )
+        resumen: ResumenCambios | None = None
+        if anterior is None:
+            estado.write("Redactando el documento técnico...")
+            documento = generar_documento_tecnico(
+                prd_markdown,
+                preferencias,
+                recuperacion.contexto,
+                llm,
+                fuentes_validas=recuperacion.fuentes,
+                temas_sin_cobertura=recuperacion.temas_sin_cobertura,
+            )
+        else:
+            nuevos = a_mensajes_langchain(
+                st.session_state.mensajes[st.session_state.indice_documento :]
+            )
+            documento, resumen = actualizar_documento_tecnico(
+                anterior,
+                nuevos,
+                prd_markdown,
+                preferencias,
+                recuperacion.contexto,
+                llm,
+                recuperacion.fuentes,
+                recuperacion.temas_sin_cobertura,
+                progreso=lambda texto: estado.update(label=texto),
+            )
         markdown = documento_tecnico_a_markdown(documento)
         estado.update(
             label="Documento técnico generado", state="complete", expanded=False
@@ -650,11 +822,24 @@ def generar_documento_guardado(llm: BaseChatModel, verbo: str = "generado") -> N
     st.session_state.ultima_recuperacion = _ultima_recuperacion(recuperacion)
     st.session_state.documento_tecnico_pendiente = False
     st.session_state.documento_tecnico_obsoleto = False
-    mensaje = f"He {verbo} `documento_tecnico.md`." + texto_documentos_consultados(
+    if resumen is None:
+        mensaje = "He generado `documento_tecnico.md`."
+    elif not resumen.hay_cambios():
+        mensaje = (
+            "`documento_tecnico.md` no cambia: no se ha detectado nada que modificar."
+        )
+    else:
+        mensaje = (
+            "He actualizado `documento_tecnico.md`.\n\n"
+            + formatear_resumen_cambios(resumen, "el documento técnico")
+        )
+    mensaje += texto_documentos_consultados(
         recuperacion.fuentes_por_tema, recuperacion.temas_sin_cobertura
     )
     agregar_mensaje_asistente(mensaje, st.session_state.fase)
-    logger.info("Documento técnico generado y guardado")
+    # Tras el mensaje de confirmación: lo que llega después será lo nuevo en la próxima vez.
+    st.session_state.indice_documento = len(st.session_state.mensajes)
+    logger.info("Documento técnico guardado: generado=%s", resumen is None)
 
 
 def ejecutar_accion(
@@ -687,7 +872,7 @@ def actualizar_prd_accion(llm: BaseChatModel | None) -> None:
         return
     historial = a_mensajes_langchain(st.session_state.mensajes)
     exito = ejecutar_accion(
-        lambda: generar_prd_guardado(historial, llm, "actualizado"),
+        lambda: generar_prd_guardado(historial, llm),
         "No se ha generado el PRD.",
         MENSAJE_PRD_INESPERADO,
     )
@@ -707,7 +892,7 @@ def actualizar_documento_accion(llm: BaseChatModel | None) -> None:
         st.rerun()
         return
     exito = ejecutar_accion(
-        lambda: generar_documento_guardado(llm, "actualizado"),
+        lambda: generar_documento_guardado(llm),
         "No se ha generado el documento técnico.",
         MENSAJE_DOCUMENTO_INESPERADO,
     )
@@ -857,7 +1042,16 @@ def procesar_mensaje(
                 destino = detectar_fase(texto, historial, fase, llm)
             if destino == "ninguna":
                 flujo = responder_conversacion_stream(
-                    texto, historial, fase, llm, cache=st.session_state.cache_rag
+                    texto,
+                    historial,
+                    fase,
+                    llm,
+                    cache=st.session_state.cache_rag,
+                    api_key=st.session_state.api_key,
+                    base_url=st.session_state.api_base_url,
+                    embedding_model=st.session_state.embedding_model,
+                    query_instruction="",
+                    collection_name=st.session_state.coleccion_rag,
                 )
                 respuesta = mostrar_respuesta_conversacion(flujo)
                 registrar_respuesta(fase, texto, pregunta_previa, respuesta)
@@ -937,13 +1131,18 @@ def mostrar_pestana_documento(llm: BaseChatModel | None) -> None:
 
 
 iniciar_estado()
+if not solicitar_credenciales_openai():
+    st.stop()
+
 # Zona fija para mensajes que aparecen solo en algunas ejecuciones (indexación y avisos). Al ser
 # siempre el mismo contenedor, los elementos de debajo conservan su posición entre ejecuciones y
 # Streamlit no deja copias atenuadas de las pestañas mientras responde el modelo.
 zona_superior = st.container()
 with zona_superior:
     asegurar_base_documental()
-llm = configurar_barra_lateral()
+llm = configurar_barra_lateral(
+    st.session_state.api_base_url, st.session_state.api_key
+)
 with zona_superior:
     mostrar_avisos()
 columna_principal, columna_flujo = st.columns([5, 1], gap="large")

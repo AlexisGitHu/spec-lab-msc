@@ -12,7 +12,7 @@ historias, duplicados, listas vacías y estados de las tecnologías.
 """
 
 import re
-from typing import Literal, Self
+from typing import Literal, Self, get_args
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
@@ -1073,3 +1073,359 @@ class DeteccionFase(BaseModel):
     @classmethod
     def validar_fase(cls, valor: str) -> str:
         return _normalizar_fase_solicitada(valor)
+
+
+# Actualización incremental del PRD: plan de cambios, redacción de esos elementos y resumen.
+AccionCambio = Literal["añadir", "modificar", "eliminar"]
+TipoElementoPRD = Literal[
+    "caso_uso", "historia", "introduccion", "objetivos", "aspectos_pendientes"
+]
+TIPOS_ELEMENTO_PRD: tuple[str, ...] = get_args(TipoElementoPRD)
+ACCIONES_CAMBIO: tuple[str, ...] = get_args(AccionCambio)
+PATRON_REFERENCIA_PROVISIONAL = r"^nueva_\d+$"
+DESCRIPCION_IDENTIFICADOR_CAMBIO = (
+    "Para modificar o eliminar: identificador existente (CU-01, HU-03). Para añadir: una "
+    "referencia provisional única como nueva_1, nueva_2; una historia nueva puede apuntar a un "
+    "caso de uso nuevo usando su referencia provisional. Vacío para introduccion, objetivos y "
+    "aspectos_pendientes"
+)
+
+
+def normalizar_referencia(valor: str) -> str:
+    """Normaliza un identificador: CU-01 y HU-01 en mayúsculas y nueva_1 en minúsculas."""
+    limpio = valor.strip()
+    if re.fullmatch(PATRON_REFERENCIA_PROVISIONAL, limpio, re.IGNORECASE):
+        return limpio.lower()
+    return limpio.upper()
+
+
+class PlanCambiosPRD(BaseModel):
+    """Plan de cambios sobre el PRD vigente: qué añadir, modificar o eliminar, sin contenido."""
+
+    class Cambio(BaseModel):
+        """Acción sobre un caso de uso, una historia o una sección del PRD."""
+
+        accion: AccionCambio = Field(
+            description="Acción sobre el elemento: añadir, modificar o eliminar"
+        )
+        tipo: TipoElementoPRD = Field(
+            description=(
+                "Tipo de elemento: caso_uso, historia, introduccion, objetivos o "
+                "aspectos_pendientes"
+            )
+        )
+        identificador: str = Field(
+            default="", description=DESCRIPCION_IDENTIFICADOR_CAMBIO
+        )
+        motivo: str = Field(
+            description="Motivo breve del cambio, basado en los mensajes nuevos"
+        )
+
+        @field_validator("accion", "tipo", mode="before")
+        @classmethod
+        def normalizar_texto(cls, valor: object) -> object:
+            return valor.strip().lower() if isinstance(valor, str) else valor
+
+        @field_validator("identificador", mode="after")
+        @classmethod
+        def normalizar_identificador(cls, valor: str) -> str:
+            return normalizar_referencia(valor)
+
+        @model_validator(mode="after")
+        def vaciar_identificador_en_secciones(self) -> Self:
+            if self.tipo not in ("caso_uso", "historia"):
+                self.identificador = ""
+            return self
+
+    cambios_prd: list[Cambio] = Field(
+        default_factory=list,
+        description=(
+            "Cambios del PRD, uno por elemento y acción; vacía si los mensajes nuevos no "
+            "cambian el PRD"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def quitar_cambios_duplicados(self) -> Self:
+        vistos: set[tuple[str, str, str]] = set()
+        unicos: list[PlanCambiosPRD.Cambio] = []
+        for cambio in self.cambios_prd:
+            clave = (cambio.accion, cambio.tipo, cambio.identificador)
+            if clave not in vistos:
+                vistos.add(clave)
+                unicos.append(cambio)
+        self.cambios_prd = unicos
+        return self
+
+
+class RedaccionPRD(BaseModel):
+    """Texto redactado solo para los elementos que indica el plan de cambios.
+
+    Los identificadores pueden ser provisionales (nueva_1); la aplicación les asigna el número
+    definitivo. Por eso no se aplican aquí los validadores de patrón del PRD.
+    """
+
+    class CasoUsoRedactado(BaseModel):
+        """Caso de uso redactado: identificador existente si se modifica, o provisional."""
+
+        identificador: str = Field(
+            description=(
+                "Identificador existente (CU-01) si el plan lo modifica, o referencia provisional "
+                "(nueva_1) si lo añade"
+            )
+        )
+        nombre: str = Field(description="Nombre breve del caso de uso")
+        actor: str = Field(
+            description="Actor principal que inicia o participa en el caso de uso"
+        )
+        descripcion: str = Field(
+            description="Descripción breve del objetivo del actor en este caso de uso"
+        )
+
+        @field_validator("identificador", mode="after")
+        @classmethod
+        def normalizar_identificador(cls, valor: str) -> str:
+            return normalizar_referencia(valor)
+
+    class HistoriaRedactada(BaseModel):
+        """Historia redactada: identificador existente si se modifica, provisional si es nueva."""
+
+        identificador: str = Field(
+            description=(
+                "Identificador existente (HU-01) si el plan lo modifica, o referencia provisional "
+                "(nueva_1) si lo añade"
+            )
+        )
+        titulo: str = Field(description="Título breve de la historia")
+        caso_uso_asociado: str = Field(
+            description=(
+                "Identificador CU-01 de un caso de uso existente, o la referencia provisional "
+                "(nueva_1) de un caso de uso añadido en el plan"
+            )
+        )
+        enunciado: str = Field(
+            description="Frase con la fórmula «Como [usuario], quiero [acción], para [beneficio]»"
+        )
+        criterios_aceptacion: list[str] = Field(
+            description="Entre 3 y 6 criterios verificables que dan la historia por terminada"
+        )
+
+        @field_validator("identificador", "caso_uso_asociado", mode="after")
+        @classmethod
+        def normalizar_identificadores(cls, valor: str) -> str:
+            return normalizar_referencia(valor)
+
+    casos_uso_redactados: list[CasoUsoRedactado] = Field(
+        default_factory=list,
+        description="Solo los casos de uso que el plan añade o modifica; vacía si no hay ninguno",
+    )
+    historias_redactadas: list[HistoriaRedactada] = Field(
+        default_factory=list,
+        description="Solo las historias que el plan añade o modifica; vacía si no hay ninguna",
+    )
+    introduccion_nueva: str = Field(
+        default="",
+        description="Nueva introducción solo si el plan la modifica; vacía significa sin cambios",
+    )
+    objetivos_nuevos: list[str] = Field(
+        default_factory=list,
+        description="Lista completa de objetivos solo si el plan los modifica; vacía sin cambios",
+    )
+    aspectos_pendientes_nuevos: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Lista completa y actualizada de aspectos pendientes si el plan los modifica (vacía "
+            "si ya no queda ninguno); si el plan no los incluye, se ignora"
+        ),
+    )
+
+
+class ResumenCambios(BaseModel):
+    """Qué cambió en el PRD en una actualización, para informar en el chat."""
+
+    modificados: list[str] = Field(
+        default_factory=list, description="Identificadores de los elementos modificados"
+    )
+    anadidos: list[str] = Field(
+        default_factory=list,
+        description="Identificadores asignados a los elementos nuevos",
+    )
+    eliminados: list[str] = Field(
+        default_factory=list, description="Identificadores de los elementos eliminados"
+    )
+    secciones: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Secciones que cambian de contenido, por ejemplo introducción u objetivos, o "
+            "reglas de desarrollo en el documento técnico"
+        ),
+    )
+    sin_cambios: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Número de elementos que no cambian: casos de uso e historias del PRD, o "
+            "tecnologías del documento técnico"
+        ),
+    )
+    motivos: dict[str, str] = Field(
+        default_factory=dict,
+        description="Motivo de cada cambio, por identificador final del elemento",
+    )
+    modo: str = Field(
+        default="incremental",
+        description="incremental si se aplicó el plan; completo si se regeneró el PRD",
+    )
+
+    def hay_cambios(self) -> bool:
+        """Indica si la actualización cambió algo del PRD."""
+        return bool(
+            self.modificados or self.anadidos or self.eliminados or self.secciones
+        )
+
+
+# Actualización incremental del documento técnico: plan de cambios, redacción y postproceso.
+TipoElementoDocumento = Literal[
+    "tecnologia",
+    "contexto_restricciones",
+    "organizacion_integracion",
+    "reglas_desarrollo",
+    "decisiones_pendientes",
+]
+TIPOS_ELEMENTO_DOCUMENTO: tuple[str, ...] = get_args(TipoElementoDocumento)
+
+
+class PlanCambiosDocumento(BaseModel):
+    """Plan de cambios sobre el documento técnico vigente, sin contenido."""
+
+    class Cambio(BaseModel):
+        """Acción sobre una tecnología o una sección del documento técnico."""
+
+        accion: AccionCambio = Field(
+            description="Acción sobre el elemento: añadir, modificar o eliminar"
+        )
+        tipo: TipoElementoDocumento = Field(
+            description=(
+                "Tipo de elemento: tecnologia, contexto_restricciones, organizacion_integracion, "
+                "reglas_desarrollo o decisiones_pendientes"
+            )
+        )
+        identificador: str = Field(
+            default="",
+            description=(
+                "Para tecnologia: su nombre tal como aparece en el documento (en una adición, el "
+                "nombre nuevo). Vacío para las secciones"
+            ),
+        )
+        motivo: str = Field(
+            description="Motivo breve del cambio, basado en los mensajes nuevos"
+        )
+
+        @field_validator("accion", "tipo", mode="before")
+        @classmethod
+        def normalizar_texto(cls, valor: object) -> object:
+            return valor.strip().lower() if isinstance(valor, str) else valor
+
+        @field_validator("identificador", mode="after")
+        @classmethod
+        def limpiar_identificador(cls, valor: str) -> str:
+            return valor.strip()
+
+        @model_validator(mode="after")
+        def vaciar_identificador_en_secciones(self) -> Self:
+            if self.tipo != "tecnologia":
+                self.identificador = ""
+            return self
+
+    cambios_documento: list[Cambio] = Field(
+        default_factory=list,
+        description=(
+            "Cambios del documento técnico, uno por elemento y acción; vacía si los mensajes "
+            "nuevos no cambian el documento"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def quitar_cambios_duplicados(self) -> Self:
+        vistos: set[tuple[str, str, str]] = set()
+        unicos: list[PlanCambiosDocumento.Cambio] = []
+        for cambio in self.cambios_documento:
+            clave = (cambio.accion, cambio.tipo, cambio.identificador.lower())
+            if clave not in vistos:
+                vistos.add(clave)
+                unicos.append(cambio)
+        self.cambios_documento = unicos
+        return self
+
+
+class RedaccionDocumento(BaseModel):
+    """Texto redactado solo para los elementos que indica el plan de cambios."""
+
+    class TecnologiaRedactada(BaseModel):
+        """Tecnología redactada con su estado normalizado, como en la extracción inicial."""
+
+        nombre: str = Field(
+            description="Nombre de la tecnología, tal como figura en el plan"
+        )
+        funcion: str = Field(description="Función que cumple dentro del producto")
+        justificacion: str = Field(
+            description="Motivo de la elección, basado en el corpus o en las restricciones"
+        )
+        estado: EstadoTecnologia = Field(
+            description=(
+                "confirmada (decidida por el usuario), propuesta (sugerencia) "
+                "o pendiente (sin decidir)"
+            )
+        )
+        categoria: str = Field(
+            default="general",
+            description="Área: lenguaje, backend, frontend, base de datos, infraestructura...",
+        )
+
+        @field_validator("estado", mode="before")
+        @classmethod
+        def normalizar_estado(cls, valor: object) -> object:
+            return _normalizar_estado(valor)
+
+        @field_validator("categoria", mode="after")
+        @classmethod
+        def categoria_por_defecto(cls, valor: str) -> str:
+            return valor.strip() or "general"
+
+    class FuenteRedactada(BaseModel):
+        """Fuente nueva del corpus que respalda lo redactado."""
+
+        fuente: str = Field(
+            description="Ruta del documento del corpus citado, tal como aparece"
+        )
+        uso: str = Field(description="Qué aporta esa fuente a la propuesta técnica")
+
+    tecnologias_redactadas: list[TecnologiaRedactada] = Field(
+        default_factory=list,
+        description="Solo las tecnologías que el plan añade o modifica; vacía si no hay ninguna",
+    )
+    contexto_restricciones_nuevo: str = Field(
+        default="",
+        description="Nuevo contexto y restricciones solo si el plan lo modifica; vacío sin cambios",
+    )
+    organizacion_integracion_nueva: str = Field(
+        default="",
+        description=(
+            "Nueva organización e integración solo si el plan la modifica; vacía sin cambios"
+        ),
+    )
+    reglas_desarrollo_nuevas: list[str] = Field(
+        default_factory=list,
+        description="Lista completa de reglas solo si el plan las modifica; vacía sin cambios",
+    )
+    decisiones_pendientes_nuevas: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Lista completa y actualizada de decisiones pendientes si el plan las modifica "
+            "(vacía si ya no queda ninguna); si el plan no las incluye, se ignora"
+        ),
+    )
+    fuentes_nuevas: list[FuenteRedactada] = Field(
+        default_factory=list,
+        description="Fuentes nuevas del corpus para lo redactado; vacía si no hay ninguna",
+    )

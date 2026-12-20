@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, cast
@@ -28,18 +28,40 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ValidationError
 
 import rag
-from entorno import es_error_certificado, problema_certificado
-from esquemas import PRD, DeteccionFase, DocumentoTecnico, TecnologiasExtraidas
+from entorno import (
+    cliente_http,
+    cliente_http_async,
+    es_error_certificado,
+    problema_certificado,
+)
+from esquemas import (
+    PATRON_REFERENCIA_PROVISIONAL,
+    PRD,
+    DeteccionFase,
+    DocumentoTecnico,
+    PlanCambiosDocumento,
+    PlanCambiosPRD,
+    RedaccionDocumento,
+    RedaccionPRD,
+    ResumenCambios,
+    TecnologiasExtraidas,
+)
 from fases import destinos_desde
 from prompts import (
     CONVERSACION_FINALIZADO_PROMPT,
     CONVERSACION_PRODUCTO_PROMPT,
     CONVERSACION_TECNICA_PROMPT,
     DETECTAR_FASE_PROMPT,
+    DOCUMENTO_DESDE_ANTERIOR_PROMPT,
     DOCUMENTO_TECNICO_PROMPT,
     EXTRAER_TECNOLOGIAS_PROMPT,
     MENSAJE_CORRECCION,
+    PLAN_CAMBIOS_DOCUMENTO_PROMPT,
+    PLAN_CAMBIOS_PRD_PROMPT,
+    PRD_DESDE_ANTERIOR_PROMPT,
     PRD_PROMPT,
+    REDACCION_DOCUMENTO_PROMPT,
+    REDACCION_PRD_PROMPT,
     RESUMEN_ETAPA_PROMPT,
 )
 
@@ -113,8 +135,11 @@ def crear_llm(
         model=modelo.strip(),
         temperature=temperatura,
         use_responses_api=False,
+        reasoning_effort="none",
         timeout=120,
         max_retries=1,
+        http_client=cliente_http(),
+        http_async_client=cliente_http_async(),
     )
 
 
@@ -124,7 +149,10 @@ def listar_modelos(base_url: str, api_key: str) -> list[str]:
     url = base_url.strip()
     try:
         with openai.OpenAI(
-            base_url=url, api_key=api_key.strip() or "EMPTY", timeout=10
+            base_url=url,
+            api_key=api_key.strip() or "EMPTY",
+            timeout=10,
+            http_client=cliente_http(),
         ) as cliente:
             respuesta = cliente.models.list()
     except openai.APIConnectionError as error:
@@ -162,7 +190,10 @@ def _ventana_del_servidor(base_url: str, api_key: str, modelo: str) -> int | Non
     """Lee max_model_len del modelo en /v1/models (vLLM lo publica); None si no está."""
     try:
         with openai.OpenAI(
-            base_url=base_url, api_key=api_key or "EMPTY", timeout=10
+            base_url=base_url,
+            api_key=api_key or "EMPTY",
+            timeout=10,
+            http_client=cliente_http(),
         ) as cliente:
             for entrada in cliente.models.list().data:
                 if entrada.id == modelo:
@@ -257,6 +288,14 @@ def _traducir_error_openai(error: openai.APIError, contexto: str) -> ErrorModelo
     if isinstance(error, openai.APIStatusError):
         estado = error.status_code
         logger.error("Error HTTP %s del servidor (%s)", estado, contexto, exc_info=True)
+        detalle = getattr(error, "message", "").strip()
+        if detalle:
+            detalle = " ".join(detalle.split())
+            if len(detalle) > 240:
+                detalle = detalle[:237].rstrip() + "..."
+            return ErrorModelo(
+                f"El servidor rechazó la solicitud (HTTP {estado}): {detalle}"
+            )
         return ErrorModelo(f"El servidor respondió con un error HTTP {estado}")
     logger.error(
         "Error inesperado del servidor de modelos (%s)", contexto, exc_info=True
@@ -455,7 +494,13 @@ def _consulta_de(llamada: ToolCall) -> str | None:
 
 
 def _consultar_corpus(
-    consulta: str, cache: dict[str, list[Document]] | None
+    consulta: str,
+    cache: dict[str, list[Document]] | None,
+    api_key: str | None,
+    base_url: str | None,
+    embedding_model: str | None,
+    query_instruction: str | None,
+    collection_name: str | None,
 ) -> tuple[str, list[Document]]:
     """Ejecuta la búsqueda y devuelve el texto para el modelo y los fragmentos encontrados.
 
@@ -463,7 +508,15 @@ def _consultar_corpus(
     sin él. La consulta no se registra porque procede del mensaje del usuario.
     """
     try:
-        documentos = rag.buscar_fragmentos(consulta, cache=cache)
+        documentos = rag.buscar_fragmentos(
+            consulta,
+            cache=cache,
+            api_key=api_key,
+            base_url=base_url,
+            embedding_model=embedding_model,
+            query_instruction=query_instruction,
+            collection_name=collection_name,
+        )
     except Exception:
         logger.error(
             "No se ha podido consultar el corpus desde la herramienta", exc_info=True
@@ -478,6 +531,12 @@ def responder_conversacion_stream(
     fase: str,
     llm: BaseChatModel,
     cache: dict[str, list[Document]] | None = None,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+    collection_name: str | None = None,
 ) -> Iterator[EventoConversacion]:
     """Emite la respuesta de un turno en eventos: texto, búsquedas al corpus y fuentes.
 
@@ -520,7 +579,15 @@ def responder_conversacion_stream(
                 contenido = MENSAJE_CONSULTA_INVALIDA
             else:
                 yield EventoBusqueda(consulta)
-                contenido, encontrados = _consultar_corpus(consulta, cache)
+                contenido, encontrados = _consultar_corpus(
+                    consulta,
+                    cache,
+                    api_key,
+                    base_url,
+                    embedding_model,
+                    query_instruction,
+                    collection_name,
+                )
                 documentos.extend(encontrados)
             resultados.append(
                 ToolMessage(content=contenido, tool_call_id=llamada["id"] or "")
@@ -568,7 +635,16 @@ def formatear_referencias(referencias: list[tuple[str, list[str]]]) -> str:
 
 
 def responder_conversacion(
-    mensaje: str, historial: list[BaseMessage], fase: str, llm: BaseChatModel
+    mensaje: str,
+    historial: list[BaseMessage],
+    fase: str,
+    llm: BaseChatModel,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+    collection_name: str | None = None,
 ) -> str:
     """Devuelve la respuesta completa de un turno, con el bloque de fuentes si hubo búsquedas.
 
@@ -576,7 +652,17 @@ def responder_conversacion(
     """
     textos: list[str] = []
     referencias: list[tuple[str, list[str]]] = []
-    for evento in responder_conversacion_stream(mensaje, historial, fase, llm):
+    for evento in responder_conversacion_stream(
+        mensaje,
+        historial,
+        fase,
+        llm,
+        api_key=api_key,
+        base_url=base_url,
+        embedding_model=embedding_model,
+        query_instruction=query_instruction,
+        collection_name=collection_name,
+    ):
         if isinstance(evento, EventoTexto):
             textos.append(evento.texto)
         elif isinstance(evento, EventoFuentes):
@@ -854,20 +940,1025 @@ def generar_documento_tecnico(
         llm,
         "documento técnico",
     )
-    datos: dict[str, Any] = documento.model_dump()
-    datos["fuentes"] = _filtrar_fuentes(datos["fuentes"], fuentes_validas)
-    datos["informacion_insuficiente"] = _anadir_temas(
+    return _ajustar_documento(
+        documento.model_dump(), fuentes_validas, temas_sin_cobertura
+    )
+
+
+def _postprocesar_datos(
+    datos: dict[str, Any],
+    fuentes_validas: list[str] | None,
+    temas_sin_cobertura: list[str] | None,
+) -> DocumentoTecnico:
+    """Ajusta fuentes y cobertura de un documento en forma de datos, y lo valida.
+
+    Filtra las fuentes con las recuperadas, añade a informacion_insuficiente los temas sin
+    cobertura y, si no queda ninguna fuente ni información insuficiente, lo indica. Lanza
+    ValueError si el resultado no cumple el esquema.
+    """
+    ajustados: dict[str, Any] = {**datos}
+    ajustados["fuentes"] = _filtrar_fuentes(datos["fuentes"], fuentes_validas)
+    ajustados["informacion_insuficiente"] = _anadir_temas(
         datos["informacion_insuficiente"], temas_sin_cobertura or []
     )
-    if not datos["fuentes"] and not datos["informacion_insuficiente"]:
-        datos["informacion_insuficiente"].append(MENSAJE_SIN_FUENTES)
+    if not ajustados["fuentes"] and not ajustados["informacion_insuficiente"]:
+        ajustados["informacion_insuficiente"].append(MENSAJE_SIN_FUENTES)
     try:
-        return DocumentoTecnico.model_validate(datos)
+        return DocumentoTecnico.model_validate(ajustados)
     except ValidationError as error:
         logger.error(
-            "El documento técnico no es válido tras ajustar fuentes y cobertura"
+            "El documento técnico no es válido tras ajustar fuentes y cobertura",
+            exc_info=True,
         )
-        raise ErrorGeneracion(
+        raise ValueError(
             "El documento técnico no es válido tras ajustar sus fuentes: "
             f"{_resumir_errores(_describir_errores(error))}."
         ) from error
+
+
+def _ajustar_documento(
+    datos: dict[str, Any],
+    fuentes_validas: list[str] | None,
+    temas_sin_cobertura: list[str] | None,
+) -> DocumentoTecnico:
+    """Igual que _postprocesar_datos, pero el fallo se comunica como ErrorGeneracion."""
+    try:
+        return _postprocesar_datos(datos, fuentes_validas, temas_sin_cobertura)
+    except ValueError as error:
+        raise ErrorGeneracion(str(error)) from error
+
+
+TIPO_CASO = "caso_uso"
+TIPO_HISTORIA = "historia"
+PREFIJO_IDENTIFICADOR = {TIPO_CASO: "CU", TIPO_HISTORIA: "HU"}
+NOMBRE_SECCION = {
+    "introduccion": "introducción",
+    "objetivos": "objetivos",
+    "aspectos_pendientes": "aspectos pendientes",
+}
+Progreso = Callable[[str], None]
+
+
+def _sin_progreso(_texto: str) -> None:
+    """Receptor de progreso vacío para las llamadas que no muestran avance."""
+
+
+def _texto_plan(
+    cambios: Sequence[PlanCambiosPRD.Cambio | PlanCambiosDocumento.Cambio],
+) -> str:
+    """Lista del plan de cambios para el prompt de redacción, una línea por cambio."""
+    lineas: list[str] = []
+    for cambio in cambios:
+        destino = f" {cambio.identificador}" if cambio.identificador else ""
+        motivo = " ".join(cambio.motivo.split())
+        lineas.append(f"- {cambio.accion} {cambio.tipo}{destino}: {motivo}")
+    return "\n".join(lineas) or "(sin cambios)"
+
+
+def _total_elementos(prd: PRD) -> int:
+    """Número de casos de uso y de historias del PRD."""
+    return len(prd.casos_uso) + len(prd.historias_usuario)
+
+
+def planificar_cambios_prd(
+    prd: PRD, historial_nuevo: list[BaseMessage], llm: BaseChatModel
+) -> PlanCambiosPRD:
+    """Pide al modelo qué elementos del PRD hay que añadir, modificar o eliminar."""
+    return _generar_estructurado(
+        PLAN_CAMBIOS_PRD_PROMPT,
+        {"prd_actual": prd.model_dump_json(indent=2), "historial": historial_nuevo},
+        PlanCambiosPRD,
+        llm,
+        "plan de cambios del PRD",
+    )
+
+
+def redactar_cambios_prd(
+    prd: PRD,
+    plan: PlanCambiosPRD,
+    historial_nuevo: list[BaseMessage],
+    llm: BaseChatModel,
+) -> RedaccionPRD:
+    """Pide al modelo el texto solo de los elementos que indica el plan."""
+    return _generar_estructurado(
+        REDACCION_PRD_PROMPT,
+        {
+            "prd_actual": prd.model_dump_json(indent=2),
+            "plan": _texto_plan(plan.cambios_prd),
+            "historial": historial_nuevo,
+        },
+        RedaccionPRD,
+        llm,
+        "redacción de los cambios del PRD",
+    )
+
+
+def _errores_redaccion(
+    plan: PlanCambiosPRD, redaccion: RedaccionPRD, disponibles: set[str]
+) -> list[str]:
+    """Comprueba que cada elemento del plan tenga su redacción y que las historias apunten bien."""
+    errores: list[str] = []
+    redactados = {
+        (TIPO_CASO, caso.identificador) for caso in redaccion.casos_uso_redactados
+    }
+    redactados |= {
+        (TIPO_HISTORIA, historia.identificador)
+        for historia in redaccion.historias_redactadas
+    }
+    for cambio in plan.cambios_prd:
+        if cambio.tipo not in (TIPO_CASO, TIPO_HISTORIA) or cambio.accion == "eliminar":
+            continue
+        if (cambio.tipo, cambio.identificador) not in redactados:
+            errores.append(f"Falta la redacción de {cambio.identificador}")
+    for historia in redaccion.historias_redactadas:
+        en_plan = any(
+            cambio.tipo == TIPO_HISTORIA
+            and cambio.accion != "eliminar"
+            and cambio.identificador == historia.identificador
+            for cambio in plan.cambios_prd
+        )
+        if en_plan and historia.caso_uso_asociado not in disponibles:
+            errores.append(
+                f"La historia {historia.identificador} apunta a un caso de uso que no existe "
+                "ni se añade"
+            )
+    return errores
+
+
+def validar_plan_prd(
+    prd: PRD, plan: PlanCambiosPRD, redaccion: RedaccionPRD | None = None
+) -> list[str]:
+    """Devuelve los problemas del plan frente al PRD; la lista vacía significa que es válido.
+
+    Con la redacción, comprueba además que cada elemento tenga su texto y que las historias
+    apunten a casos de uso existentes o añadidos. No lanza errores: el llamador decide si pasa
+    al respaldo.
+    """
+    errores: list[str] = []
+    existentes = {
+        TIPO_CASO: {caso.identificador for caso in prd.casos_uso},
+        TIPO_HISTORIA: {historia.identificador for historia in prd.historias_usuario},
+    }
+    referencias: set[str] = set()
+    casos_nuevos: set[str] = set()
+    acciones: dict[tuple[str, str], str] = {}
+    for cambio in plan.cambios_prd:
+        if cambio.tipo not in existentes:
+            if cambio.accion == "eliminar":
+                errores.append(f"No se puede eliminar la sección {cambio.tipo}")
+            continue
+        if cambio.accion == "añadir":
+            if not re.fullmatch(PATRON_REFERENCIA_PROVISIONAL, cambio.identificador):
+                errores.append(
+                    "Un elemento añadido debe usar una referencia provisional (nueva_1)"
+                )
+            elif cambio.identificador in referencias:
+                errores.append(
+                    f"La referencia provisional {cambio.identificador} se repite"
+                )
+            else:
+                referencias.add(cambio.identificador)
+                if cambio.tipo == TIPO_CASO:
+                    casos_nuevos.add(cambio.identificador)
+            continue
+        if cambio.identificador not in existentes[cambio.tipo]:
+            errores.append(
+                f"El identificador {cambio.identificador} no existe en el PRD"
+            )
+            continue
+        clave = (cambio.tipo, cambio.identificador)
+        if acciones.get(clave, cambio.accion) != cambio.accion:
+            errores.append(
+                f"El elemento {cambio.identificador} tiene acciones contradictorias"
+            )
+        acciones[clave] = cambio.accion
+
+    casos_eliminados = {
+        identificador
+        for (tipo, identificador), accion in acciones.items()
+        if tipo == TIPO_CASO and accion == "eliminar"
+    }
+    historias_tocadas = {
+        identificador for (tipo, identificador) in acciones if tipo == TIPO_HISTORIA
+    }
+    for caso in sorted(casos_eliminados):
+        conservadas = [
+            historia.identificador
+            for historia in prd.historias_de(caso)
+            if historia.identificador not in historias_tocadas
+        ]
+        if conservadas:
+            errores.append(
+                f"Eliminar {caso} dejaría sin caso de uso a {', '.join(conservadas)}"
+            )
+
+    if redaccion is not None:
+        disponibles = (existentes[TIPO_CASO] - casos_eliminados) | casos_nuevos
+        errores.extend(_errores_redaccion(plan, redaccion, disponibles))
+    return errores
+
+
+def _mayor_numero(identificadores: Iterable[str]) -> int:
+    """Mayor número de identificadores como CU-01 y HU-01; 0 si no hay ninguno."""
+    return max(
+        (int(identificador.split("-")[1]) for identificador in identificadores),
+        default=0,
+    )
+
+
+def _asignar_identificadores(
+    prd: PRD, plan: PlanCambiosPRD, motivos: dict[str, str]
+) -> dict[str, str]:
+    """Asigna a cada elemento nuevo el siguiente número libre y anota su motivo.
+
+    El número libre sale del máximo del PRD anterior, que ya incluye lo que se elimina en esta
+    operación, así que un identificador eliminado no se reutiliza.
+    """
+    siguientes = {
+        TIPO_CASO: _mayor_numero(caso.identificador for caso in prd.casos_uso),
+        TIPO_HISTORIA: _mayor_numero(
+            historia.identificador for historia in prd.historias_usuario
+        ),
+    }
+    asignados: dict[str, str] = {}
+    for cambio in plan.cambios_prd:
+        if cambio.accion != "añadir" or cambio.tipo not in PREFIJO_IDENTIFICADOR:
+            continue
+        siguientes[cambio.tipo] += 1
+        identificador = (
+            f"{PREFIJO_IDENTIFICADOR[cambio.tipo]}-{siguientes[cambio.tipo]:02d}"
+        )
+        asignados[cambio.identificador] = identificador
+        motivos[identificador] = cambio.motivo
+    return asignados
+
+
+def _redactado(redactados: dict[str, dict[str, Any]], clave: str) -> dict[str, Any]:
+    """Copia la redacción de un elemento; error si el modelo no la envió."""
+    if clave not in redactados:
+        raise ValueError(f"Falta la redacción del elemento {clave}")
+    return dict(redactados[clave])
+
+
+def _coleccion_actualizada(
+    originales: list[dict[str, Any]],
+    acciones: dict[str, str],
+    nuevos: list[tuple[str, str]],
+    redactados: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sustituye o elimina por identificador y añade al final los elementos nuevos."""
+    existentes = {original["identificador"] for original in originales}
+    desconocidos = sorted(set(acciones) - existentes)
+    if desconocidos:
+        raise ValueError(
+            "El plan cita identificadores que no existen: " + ", ".join(desconocidos)
+        )
+    resultado: list[dict[str, Any]] = []
+    for original in originales:
+        identificador = original["identificador"]
+        accion = acciones.get(identificador)
+        if accion == "eliminar":
+            continue
+        if accion == "modificar":
+            contenido = _redactado(redactados, identificador)
+            resultado.append({**contenido, "identificador": identificador})
+        else:
+            resultado.append(dict(original))
+    for identificador, referencia in nuevos:
+        contenido = _redactado(redactados, referencia)
+        resultado.append({**contenido, "identificador": identificador})
+    return resultado
+
+
+def _seccion_lista(
+    actual: list[str], en_plan: bool, nueva: list[str], puede_vaciarse: bool = False
+) -> list[str]:
+    """Sustituye una lista solo si el plan la incluye.
+
+    Las listas obligatorias (objetivos, reglas) solo se sustituyen si la redacción trae
+    contenido. Las de pendientes (puede_vaciarse) se sustituyen aunque queden vacías: significa
+    que ya no queda nada pendiente.
+    """
+    limpia = [entrada.strip() for entrada in nueva if entrada.strip()]
+    if not en_plan:
+        return list(actual)
+    return limpia if limpia or puede_vaciarse else list(actual)
+
+
+def _por_id(
+    elementos: Sequence[PRD.CasoUso | PRD.HistoriaUsuario],
+) -> dict[str, dict[str, Any]]:
+    """Elementos del PRD indexados por identificador, con su contenido como diccionario."""
+    return {elemento.identificador: elemento.model_dump() for elemento in elementos}
+
+
+def _clasificar(
+    antes: dict[str, dict[str, Any]], despues: dict[str, dict[str, Any]]
+) -> tuple[list[str], list[str], list[str], int]:
+    """Modificados, añadidos, eliminados y número de elementos sin cambios entre dos versiones."""
+    modificados = [
+        i for i, valor in antes.items() if i in despues and despues[i] != valor
+    ]
+    anadidos = [i for i in despues if i not in antes]
+    eliminados = [i for i in antes if i not in despues]
+    sin_cambios = sum(
+        1 for i, valor in antes.items() if i in despues and despues[i] == valor
+    )
+    return modificados, anadidos, eliminados, sin_cambios
+
+
+def _secciones_cambiadas(antes: PRD, despues: PRD) -> list[str]:
+    """Nombres de las secciones de texto que cambian de contenido."""
+    cambios: list[str] = []
+    if antes.introduccion != despues.introduccion:
+        cambios.append(NOMBRE_SECCION["introduccion"])
+    if antes.objetivos != despues.objetivos:
+        cambios.append(NOMBRE_SECCION["objetivos"])
+    if antes.aspectos_pendientes != despues.aspectos_pendientes:
+        cambios.append(NOMBRE_SECCION["aspectos_pendientes"])
+    return cambios
+
+
+def _resumen_entre(
+    antes: PRD, despues: PRD, motivos: dict[str, str], modo: str
+) -> ResumenCambios:
+    """Compara dos versiones del PRD por identificador y arma el resumen."""
+    mod_casos, add_casos, del_casos, ok_casos = _clasificar(
+        _por_id(antes.casos_uso), _por_id(despues.casos_uso)
+    )
+    mod_hist, add_hist, del_hist, ok_hist = _clasificar(
+        _por_id(antes.historias_usuario), _por_id(despues.historias_usuario)
+    )
+    modificados = [*mod_casos, *mod_hist]
+    anadidos = [*add_casos, *add_hist]
+    eliminados = [*del_casos, *del_hist]
+    afectados = {*modificados, *anadidos, *eliminados}
+    return ResumenCambios(
+        modificados=modificados,
+        anadidos=anadidos,
+        eliminados=eliminados,
+        secciones=_secciones_cambiadas(antes, despues),
+        sin_cambios=ok_casos + ok_hist,
+        motivos={i: motivos[i] for i in afectados if i in motivos},
+        modo=modo,
+    )
+
+
+def aplicar_cambios_prd(
+    prd: PRD, plan: PlanCambiosPRD, redaccion: RedaccionPRD
+) -> tuple[PRD, ResumenCambios]:
+    """Aplica el plan y su redacción al PRD sin usar el modelo.
+
+    Sustituye, elimina o añade por identificador; los identificadores nuevos los asigna Python y
+    el resto del PRD queda igual. Construye el PRD con PRD.model_validate, así que pasa todos los
+    validadores. Lanza ValueError si falta una redacción o el resultado no es válido.
+    """
+    motivos: dict[str, str] = {}
+    asignados = _asignar_identificadores(prd, plan, motivos)
+    acciones: dict[str, dict[str, str]] = {TIPO_CASO: {}, TIPO_HISTORIA: {}}
+    for cambio in plan.cambios_prd:
+        if cambio.tipo in acciones and cambio.accion != "añadir":
+            acciones[cambio.tipo][cambio.identificador] = cambio.accion
+            motivos[cambio.identificador] = cambio.motivo
+    nuevos: dict[str, list[tuple[str, str]]] = {TIPO_CASO: [], TIPO_HISTORIA: []}
+    for cambio in plan.cambios_prd:
+        if cambio.tipo in nuevos and cambio.accion == "añadir":
+            nuevos[cambio.tipo].append(
+                (asignados[cambio.identificador], cambio.identificador)
+            )
+
+    casos_redactados = {
+        caso.identificador: caso.model_dump() for caso in redaccion.casos_uso_redactados
+    }
+    historias_redactadas = {
+        historia.identificador: {
+            **historia.model_dump(),
+            "caso_uso_asociado": asignados.get(
+                historia.caso_uso_asociado, historia.caso_uso_asociado
+            ),
+        }
+        for historia in redaccion.historias_redactadas
+    }
+    casos = _coleccion_actualizada(
+        [caso.model_dump() for caso in prd.casos_uso],
+        acciones[TIPO_CASO],
+        nuevos[TIPO_CASO],
+        casos_redactados,
+    )
+    historias = _coleccion_actualizada(
+        [historia.model_dump() for historia in prd.historias_usuario],
+        acciones[TIPO_HISTORIA],
+        nuevos[TIPO_HISTORIA],
+        historias_redactadas,
+    )
+
+    tipos_plan = {cambio.tipo for cambio in plan.cambios_prd}
+    introduccion = prd.introduccion
+    if "introduccion" in tipos_plan and redaccion.introduccion_nueva.strip():
+        introduccion = redaccion.introduccion_nueva.strip()
+    try:
+        nuevo = PRD.model_validate(
+            {
+                "introduccion": introduccion,
+                "objetivos": _seccion_lista(
+                    prd.objetivos, "objetivos" in tipos_plan, redaccion.objetivos_nuevos
+                ),
+                "casos_uso": casos,
+                "historias_usuario": historias,
+                "aspectos_pendientes": _seccion_lista(
+                    prd.aspectos_pendientes,
+                    "aspectos_pendientes" in tipos_plan,
+                    redaccion.aspectos_pendientes_nuevos,
+                    puede_vaciarse=True,
+                ),
+            }
+        )
+    except ValidationError as error:
+        raise ValueError(
+            "El PRD resultante no es válido: " + "; ".join(_describir_errores(error))
+        ) from error
+    return nuevo, _resumen_entre(prd, nuevo, motivos, "incremental")
+
+
+def _regenerar_prd(
+    prd: PRD,
+    historial_completo: list[BaseMessage],
+    llm: BaseChatModel,
+    progreso: Progreso,
+) -> tuple[PRD, ResumenCambios]:
+    """Respaldo: regenera el PRD completo partiendo de la versión anterior."""
+    progreso("Regenerando el PRD completo...")
+    nuevo = _generar_estructurado(
+        PRD_DESDE_ANTERIOR_PROMPT,
+        {"prd_actual": prd.model_dump_json(indent=2), "historial": historial_completo},
+        PRD,
+        llm,
+        "PRD a partir de la versión anterior",
+    )
+    return nuevo, _resumen_entre(prd, nuevo, {}, "completo")
+
+
+def actualizar_prd(
+    prd: PRD,
+    historial_nuevo: list[BaseMessage],
+    historial_completo: list[BaseMessage],
+    llm: BaseChatModel,
+    progreso: Progreso | None = None,
+) -> tuple[PRD, ResumenCambios]:
+    """Actualiza el PRD de forma incremental; si el plan o el resultado no sirven, lo regenera.
+
+    Plan, redacción y aplicación van por separado. Si el plan o la redacción no validan, o la
+    aplicación falla, se regenera el PRD completo a partir de la versión anterior. Los errores
+    de la API (ErrorModelo) se propagan. El progreso se comunica con la función indicada.
+    """
+    avisar: Progreso = progreso or _sin_progreso
+    avisar("Identificando cambios...")
+    try:
+        plan = planificar_cambios_prd(prd, historial_nuevo, llm)
+    except ErrorGeneracion:
+        logger.warning(
+            "No se ha podido planificar el PRD; se regenera completo", exc_info=True
+        )
+        return _regenerar_prd(prd, historial_completo, llm, avisar)
+    if not plan.cambios_prd:
+        logger.info("Actualización del PRD sin cambios")
+        return prd, ResumenCambios(
+            sin_cambios=_total_elementos(prd), modo="incremental"
+        )
+
+    errores = validar_plan_prd(prd, plan)
+    if errores:
+        logger.warning(
+            "Plan de cambios no válido (%s); se regenera el PRD completo",
+            _resumir_errores(errores),
+        )
+        return _regenerar_prd(prd, historial_completo, llm, avisar)
+
+    redactables = sum(1 for cambio in plan.cambios_prd if cambio.accion != "eliminar")
+    avisar(f"Redactando {redactables} elementos...")
+    try:
+        redaccion = redactar_cambios_prd(prd, plan, historial_nuevo, llm)
+    except ErrorGeneracion:
+        logger.warning(
+            "No se ha podido redactar el PRD; se regenera completo", exc_info=True
+        )
+        return _regenerar_prd(prd, historial_completo, llm, avisar)
+
+    avisar("Aplicando y validando...")
+    errores = validar_plan_prd(prd, plan, redaccion)
+    if errores:
+        logger.warning(
+            "Redacción no válida para el plan (%s); se regenera el PRD completo",
+            _resumir_errores(errores),
+        )
+        return _regenerar_prd(prd, historial_completo, llm, avisar)
+    try:
+        nuevo, resumen = aplicar_cambios_prd(prd, plan, redaccion)
+    except ValueError:
+        logger.warning(
+            "No se han podido aplicar los cambios; se regenera completo", exc_info=True
+        )
+        return _regenerar_prd(prd, historial_completo, llm, avisar)
+    logger.info(
+        "PRD actualizado de forma incremental: modificados=%d, añadidos=%d, eliminados=%d",
+        len(resumen.modificados),
+        len(resumen.anadidos),
+        len(resumen.eliminados),
+    )
+    return nuevo, resumen
+
+
+def _contar_elementos(cantidad: int) -> str:
+    """Cantidad de elementos con el sustantivo en singular o plural."""
+    return f"{cantidad} elemento" if cantidad == 1 else f"{cantidad} elementos"
+
+
+def _con_motivos(identificadores: list[str], motivos: dict[str, str]) -> str:
+    """Identificadores separados por punto y coma, con su motivo entre paréntesis si lo hay."""
+    partes: list[str] = []
+    for identificador in identificadores:
+        motivo = " ".join(motivos.get(identificador, "").split())
+        partes.append(f"{identificador} ({motivo})" if motivo else identificador)
+    return "; ".join(partes)
+
+
+def formatear_resumen_cambios(
+    resumen: ResumenCambios, documento: str = "el PRD"
+) -> str:
+    """Resumen en Markdown de lo que ha cambiado en un documento, para el chat."""
+    if not resumen.hay_cambios():
+        return f"No se han detectado cambios en {documento}."
+    lineas: list[str] = []
+    if resumen.modificados:
+        lineas.append(
+            "- Modificadas: " + _con_motivos(resumen.modificados, resumen.motivos)
+        )
+    if resumen.anadidos:
+        lineas.append("- Añadidas: " + _con_motivos(resumen.anadidos, resumen.motivos))
+    if resumen.eliminados:
+        lineas.append(
+            "- Eliminadas: " + _con_motivos(resumen.eliminados, resumen.motivos)
+        )
+    if resumen.secciones:
+        lineas.append("- Secciones actualizadas: " + ", ".join(resumen.secciones))
+    lineas.append(f"- Sin cambios: {_contar_elementos(resumen.sin_cambios)}")
+    texto = "\n".join(lineas)
+    if resumen.modo == "completo":
+        texto += "\n\nActualización completa a partir de la versión anterior."
+    return texto
+
+
+TIPO_TECNOLOGIA = "tecnologia"
+NOMBRE_SECCION_DOCUMENTO = {
+    "contexto_restricciones": "contexto y restricciones",
+    "organizacion_integracion": "organización e integración",
+    "reglas_desarrollo": "reglas de desarrollo",
+    "decisiones_pendientes": "decisiones pendientes",
+}
+
+
+def planificar_cambios_documento(
+    documento: DocumentoTecnico,
+    historial_nuevo: list[BaseMessage],
+    prd_markdown: str,
+    llm: BaseChatModel,
+) -> PlanCambiosDocumento:
+    """Pide al modelo qué tecnologías y secciones del documento hay que cambiar."""
+    return _generar_estructurado(
+        PLAN_CAMBIOS_DOCUMENTO_PROMPT,
+        {
+            "documento_actual": documento.model_dump_json(indent=2),
+            "historial": historial_nuevo,
+            "prd": prd_markdown,
+        },
+        PlanCambiosDocumento,
+        llm,
+        "plan de cambios del documento técnico",
+    )
+
+
+def redactar_cambios_documento(
+    documento: DocumentoTecnico,
+    plan: PlanCambiosDocumento,
+    historial_nuevo: list[BaseMessage],
+    prd_markdown: str,
+    contexto: str,
+    llm: BaseChatModel,
+) -> RedaccionDocumento:
+    """Pide al modelo el texto solo de los elementos que indica el plan."""
+    return _generar_estructurado(
+        REDACCION_DOCUMENTO_PROMPT,
+        {
+            "documento_actual": documento.model_dump_json(indent=2),
+            "plan": _texto_plan(plan.cambios_documento),
+            "historial": historial_nuevo,
+            "prd": prd_markdown,
+            "contexto": contexto,
+        },
+        RedaccionDocumento,
+        llm,
+        "redacción de los cambios del documento técnico",
+    )
+
+
+def _errores_tecnologias(
+    documento: DocumentoTecnico, plan: PlanCambiosDocumento
+) -> list[str]:
+    """Errores del plan sobre las tecnologías: existencia, duplicados y acciones contradictorias."""
+    errores: list[str] = []
+    existentes = {tecnologia.nombre.lower() for tecnologia in documento.tecnologias}
+    acciones: dict[str, str] = {}
+    for cambio in plan.cambios_documento:
+        if cambio.tipo != TIPO_TECNOLOGIA:
+            continue
+        if not cambio.identificador:
+            errores.append("Falta el nombre de una tecnología en el plan")
+            continue
+        clave = cambio.identificador.lower()
+        if cambio.accion == "añadir" and clave in existentes:
+            errores.append(
+                f"La tecnología {cambio.identificador} ya existe en el documento"
+            )
+        elif cambio.accion != "añadir" and clave not in existentes:
+            errores.append(
+                f"La tecnología {cambio.identificador} no existe en el documento"
+            )
+        if acciones.get(clave, cambio.accion) != cambio.accion:
+            errores.append(
+                f"La tecnología {cambio.identificador} tiene acciones contradictorias"
+            )
+        acciones[clave] = cambio.accion
+    return errores
+
+
+def validar_plan_documento(
+    documento: DocumentoTecnico,
+    plan: PlanCambiosDocumento,
+    redaccion: RedaccionDocumento | None = None,
+) -> list[str]:
+    """Devuelve los problemas del plan frente al documento; la lista vacía significa que es válido.
+
+    Modificar o eliminar exige una tecnología existente; añadir exige una que no exista; las
+    secciones solo admiten modificar; una acción contradictoria sobre la misma tecnología es un
+    error. Con la redacción, comprueba además que cada tecnología añadida o modificada tenga su
+    texto. No lanza errores: el llamador decide si pasa al respaldo.
+    """
+    errores = _errores_tecnologias(documento, plan)
+    for cambio in plan.cambios_documento:
+        if cambio.tipo != TIPO_TECNOLOGIA and cambio.accion != "modificar":
+            errores.append(f"La sección {cambio.tipo} solo admite modificar")
+    if redaccion is not None:
+        redactadas = {
+            tecnologia.nombre.lower() for tecnologia in redaccion.tecnologias_redactadas
+        }
+        for cambio in plan.cambios_documento:
+            if cambio.tipo != TIPO_TECNOLOGIA or cambio.accion == "eliminar":
+                continue
+            if cambio.identificador and cambio.identificador.lower() not in redactadas:
+                errores.append(f"Falta la redacción de {cambio.identificador}")
+    return errores
+
+
+def _tecnologias_actualizadas(
+    documento: DocumentoTecnico,
+    acciones: dict[str, str],
+    anadidas: list[str],
+    redactadas: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sustituye por nombre conservando la posición, elimina y añade al final."""
+    existentes = {tecnologia.nombre.lower() for tecnologia in documento.tecnologias}
+    desconocidas = sorted(
+        clave
+        for clave, accion in acciones.items()
+        if accion != "añadir" and clave not in existentes
+    )
+    if desconocidas:
+        raise ValueError(
+            "El plan cita tecnologías que no existen: " + ", ".join(desconocidas)
+        )
+    repetidas = sorted(clave for clave in anadidas if clave in existentes)
+    if repetidas:
+        raise ValueError(
+            "El plan añade tecnologías que ya existen: " + ", ".join(repetidas)
+        )
+
+    resultado: list[dict[str, Any]] = []
+    for tecnologia in documento.tecnologias:
+        clave = tecnologia.nombre.lower()
+        accion = acciones.get(clave)
+        if accion == "eliminar":
+            continue
+        if accion == "modificar":
+            contenido = _redactado(redactadas, clave)
+            resultado.append({**contenido, "nombre": tecnologia.nombre})
+        else:
+            resultado.append(tecnologia.model_dump())
+    for clave in anadidas:
+        resultado.append(_redactado(redactadas, clave))
+    return resultado
+
+
+def _combinar_fuentes(
+    anteriores: list[dict[str, str]], nuevas: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    """Une las fuentes anteriores y las nuevas, con una sola entrada por ruta."""
+    combinadas: list[dict[str, str]] = []
+    vistas: set[str] = set()
+    for fuente in [*anteriores, *nuevas]:
+        ruta = _ruta_de_fuente(fuente["fuente"])
+        if ruta not in vistas:
+            vistas.add(ruta)
+            combinadas.append({**fuente, "fuente": ruta})
+    return combinadas
+
+
+def _seccion_texto(actual: str, en_plan: bool, nueva: str) -> str:
+    """Sustituye un texto del documento solo si el plan lo incluye y la redacción trae contenido."""
+    limpio = nueva.strip()
+    return limpio if en_plan and limpio else actual
+
+
+def _secciones_documento_cambiadas(
+    antes: DocumentoTecnico, despues: DocumentoTecnico
+) -> list[str]:
+    """Nombres de las secciones del documento que cambian de contenido."""
+    pares = {
+        "contexto_restricciones": (
+            antes.contexto_restricciones,
+            despues.contexto_restricciones,
+        ),
+        "organizacion_integracion": (
+            antes.organizacion_integracion,
+            despues.organizacion_integracion,
+        ),
+        "reglas_desarrollo": (antes.reglas_desarrollo, despues.reglas_desarrollo),
+        "decisiones_pendientes": (
+            antes.decisiones_pendientes,
+            despues.decisiones_pendientes,
+        ),
+    }
+    return [
+        NOMBRE_SECCION_DOCUMENTO[seccion]
+        for seccion, (previo, actual) in pares.items()
+        if previo != actual
+    ]
+
+
+def aplicar_cambios_documento(
+    documento: DocumentoTecnico,
+    plan: PlanCambiosDocumento,
+    redaccion: RedaccionDocumento,
+    fuentes_validas: list[str] | None,
+    temas_sin_cobertura: list[str] | None,
+) -> tuple[DocumentoTecnico, ResumenCambios]:
+    """Aplica el plan y su redacción al documento técnico sin usar el modelo.
+
+    Las tecnologías se identifican por nombre sin distinguir mayúsculas. Las fuentes se combinan
+    con las nuevas y pasan el mismo postproceso que la generación completa. Lanza ValueError si
+    falta una redacción o el resultado no es válido.
+    """
+    motivos: dict[str, str] = {}
+    acciones: dict[str, str] = {}
+    anadidas: list[str] = []
+    for cambio in plan.cambios_documento:
+        if cambio.tipo != TIPO_TECNOLOGIA:
+            continue
+        clave = cambio.identificador.lower()
+        acciones[clave] = cambio.accion
+        motivos[clave] = cambio.motivo
+        if cambio.accion == "añadir":
+            anadidas.append(clave)
+    redactadas = {
+        tecnologia.nombre.lower(): tecnologia.model_dump()
+        for tecnologia in redaccion.tecnologias_redactadas
+    }
+    tecnologias = _tecnologias_actualizadas(
+        documento, acciones, list(dict.fromkeys(anadidas)), redactadas
+    )
+
+    tipos_plan = {cambio.tipo for cambio in plan.cambios_documento}
+    datos: dict[str, Any] = {
+        "contexto_restricciones": _seccion_texto(
+            documento.contexto_restricciones,
+            "contexto_restricciones" in tipos_plan,
+            redaccion.contexto_restricciones_nuevo,
+        ),
+        "tecnologias": tecnologias,
+        "organizacion_integracion": _seccion_texto(
+            documento.organizacion_integracion,
+            "organizacion_integracion" in tipos_plan,
+            redaccion.organizacion_integracion_nueva,
+        ),
+        "reglas_desarrollo": _seccion_lista(
+            documento.reglas_desarrollo,
+            "reglas_desarrollo" in tipos_plan,
+            redaccion.reglas_desarrollo_nuevas,
+        ),
+        "fuentes": _combinar_fuentes(
+            [fuente.model_dump() for fuente in documento.fuentes],
+            [fuente.model_dump() for fuente in redaccion.fuentes_nuevas],
+        ),
+        "decisiones_pendientes": _seccion_lista(
+            documento.decisiones_pendientes,
+            "decisiones_pendientes" in tipos_plan,
+            redaccion.decisiones_pendientes_nuevas,
+            puede_vaciarse=True,
+        ),
+        "informacion_insuficiente": list(documento.informacion_insuficiente),
+    }
+    nuevo = _postprocesar_datos(datos, fuentes_validas, temas_sin_cobertura)
+    return nuevo, _resumen_entre_documentos(documento, nuevo, motivos, "incremental")
+
+
+def _resumen_entre_documentos(
+    antes: DocumentoTecnico,
+    despues: DocumentoTecnico,
+    motivos: dict[str, str],
+    modo: str,
+) -> ResumenCambios:
+    """Compara dos versiones del documento por nombre de tecnología y arma el resumen.
+
+    `motivos` va indexado por el nombre en minúsculas, como el plan.
+    """
+    previas = {
+        tecnologia.nombre: tecnologia.model_dump() for tecnologia in antes.tecnologias
+    }
+    actuales = {
+        tecnologia.nombre: tecnologia.model_dump() for tecnologia in despues.tecnologias
+    }
+    modificados, anadidos, eliminados, sin_cambios = _clasificar(previas, actuales)
+    return ResumenCambios(
+        modificados=modificados,
+        anadidos=anadidos,
+        eliminados=eliminados,
+        secciones=_secciones_documento_cambiadas(antes, despues),
+        sin_cambios=sin_cambios,
+        motivos={
+            nombre: motivos[nombre.lower()]
+            for nombre in [*modificados, *anadidos, *eliminados]
+            if nombre.lower() in motivos
+        },
+        modo=modo,
+    )
+
+
+def _regenerar_documento(
+    documento: DocumentoTecnico,
+    preferencias: str,
+    prd_markdown: str,
+    contexto: str,
+    llm: BaseChatModel,
+    fuentes_validas: list[str],
+    temas_sin_cobertura: list[str],
+    progreso: Progreso,
+) -> tuple[DocumentoTecnico, ResumenCambios]:
+    """Respaldo: regenera el documento completo partiendo de la versión anterior."""
+    progreso("Regenerando el documento técnico completo...")
+    generado = _generar_estructurado(
+        DOCUMENTO_DESDE_ANTERIOR_PROMPT,
+        {
+            "documento_actual": documento.model_dump_json(indent=2),
+            "prd": prd_markdown,
+            "preferencias": preferencias,
+            "contexto": contexto,
+        },
+        DocumentoTecnico,
+        llm,
+        "documento técnico a partir de la versión anterior",
+    )
+    nuevo = _ajustar_documento(
+        generado.model_dump(), fuentes_validas, temas_sin_cobertura
+    )
+    return nuevo, _resumen_entre_documentos(documento, nuevo, {}, "completo")
+
+
+def actualizar_documento_tecnico(
+    documento: DocumentoTecnico,
+    historial_nuevo: list[BaseMessage],
+    prd_markdown: str,
+    preferencias: str,
+    contexto: str,
+    llm: BaseChatModel,
+    fuentes_validas: list[str],
+    temas_sin_cobertura: list[str],
+    progreso: Progreso | None = None,
+) -> tuple[DocumentoTecnico, ResumenCambios]:
+    """Actualiza el documento técnico de forma incremental; si el plan o el resultado no sirven,
+    lo regenera.
+
+    Plan, redacción y aplicación van por separado. Si el plan o la redacción no validan, o la
+    aplicación falla, se regenera el documento completo a partir de la versión anterior. Los
+    errores de la API (ErrorModelo) se propagan. El progreso se comunica con la función indicada.
+    """
+    avisar: Progreso = progreso or _sin_progreso
+    avisar("Identificando cambios...")
+    try:
+        plan = planificar_cambios_documento(
+            documento, historial_nuevo, prd_markdown, llm
+        )
+    except ErrorGeneracion:
+        logger.warning(
+            "No se ha podido planificar el documento técnico; se regenera completo",
+            exc_info=True,
+        )
+        return _regenerar_documento(
+            documento,
+            preferencias,
+            prd_markdown,
+            contexto,
+            llm,
+            fuentes_validas,
+            temas_sin_cobertura,
+            avisar,
+        )
+    if not plan.cambios_documento:
+        logger.info("Actualización del documento técnico sin cambios")
+        return documento, ResumenCambios(
+            sin_cambios=len(documento.tecnologias), modo="incremental"
+        )
+
+    errores = validar_plan_documento(documento, plan)
+    if errores:
+        logger.warning(
+            "Plan de cambios del documento no válido (%s); se regenera completo",
+            _resumir_errores(errores),
+        )
+        return _regenerar_documento(
+            documento,
+            preferencias,
+            prd_markdown,
+            contexto,
+            llm,
+            fuentes_validas,
+            temas_sin_cobertura,
+            avisar,
+        )
+
+    redactables = sum(
+        1 for cambio in plan.cambios_documento if cambio.accion != "eliminar"
+    )
+    avisar(f"Redactando {redactables} elementos...")
+    try:
+        redaccion = redactar_cambios_documento(
+            documento, plan, historial_nuevo, prd_markdown, contexto, llm
+        )
+    except ErrorGeneracion:
+        logger.warning(
+            "No se ha podido redactar el documento técnico; se regenera completo",
+            exc_info=True,
+        )
+        return _regenerar_documento(
+            documento,
+            preferencias,
+            prd_markdown,
+            contexto,
+            llm,
+            fuentes_validas,
+            temas_sin_cobertura,
+            avisar,
+        )
+
+    avisar("Aplicando y validando...")
+    errores = validar_plan_documento(documento, plan, redaccion)
+    if errores:
+        logger.warning(
+            "Redacción del documento no válida para el plan (%s); se regenera completo",
+            _resumir_errores(errores),
+        )
+        return _regenerar_documento(
+            documento,
+            preferencias,
+            prd_markdown,
+            contexto,
+            llm,
+            fuentes_validas,
+            temas_sin_cobertura,
+            avisar,
+        )
+    try:
+        nuevo, resumen = aplicar_cambios_documento(
+            documento, plan, redaccion, fuentes_validas, temas_sin_cobertura
+        )
+    except ValueError:
+        logger.warning(
+            "No se han podido aplicar los cambios al documento; se regenera completo",
+            exc_info=True,
+        )
+        return _regenerar_documento(
+            documento,
+            preferencias,
+            prd_markdown,
+            contexto,
+            llm,
+            fuentes_validas,
+            temas_sin_cobertura,
+            avisar,
+        )
+    logger.info(
+        "Documento técnico actualizado de forma incremental: modificadas=%d, añadidas=%d, "
+        "eliminadas=%d",
+        len(resumen.modificados),
+        len(resumen.anadidos),
+        len(resumen.eliminados),
+    )
+    return nuevo, resumen

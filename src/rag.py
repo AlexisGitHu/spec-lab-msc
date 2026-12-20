@@ -25,7 +25,13 @@ from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_openai import OpenAIEmbeddings
 
-from entorno import es_error_certificado, problema_certificado, ruta_proyecto
+from entorno import (
+    cliente_http,
+    cliente_http_async,
+    es_error_certificado,
+    problema_certificado,
+    ruta_proyecto,
+)
 from esquemas import TecnologiasExtraidas
 
 logger = logging.getLogger(__name__)
@@ -103,6 +109,10 @@ class _Buscador:
     limite: int
     cache: dict[str, list[Document]] | None
     coleccion_id: str
+    base_url: str | None = None
+    embedding_model: str | None = None
+    query_instruction: str | None = None
+    collection_name: str = COLLECTION_NAME
     buscable: Chroma | None = None
     nuevas: int = 0
     reutilizadas: int = 0
@@ -116,9 +126,17 @@ class _Buscador:
             self.reutilizadas += 1
             return copiar_documentos(self.cache[clave])
         if self.buscable is None:
-            self.buscable = abrir_coleccion(self.api_key)
+            self.buscable = abrir_coleccion(
+                self.api_key,
+                base_url=self.base_url,
+                embedding_model=self.embedding_model,
+                query_instruction=self.query_instruction,
+                collection_name=self.collection_name,
+            )
         self.nuevas += 1
-        documentos = _buscar(self.buscable, texto, self.limite, filtro)
+        documentos = _buscar(
+            self.buscable, texto, self.limite, filtro, base_url=self.base_url
+        )
         if self.cache is not None:
             self.cache[clave] = copiar_documentos(documentos)
         return documentos
@@ -149,7 +167,13 @@ class EmbeddingsQwen(OpenAIEmbeddings):
         return await super().aembed_query(self._con_instruccion(text))
 
 
-def crear_embeddings(api_key: str | None = None) -> EmbeddingsQwen:
+def crear_embeddings(
+    api_key: str | None = None,
+    *,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+) -> EmbeddingsQwen:
     """Crea el cliente de embeddings del servidor TEI.
 
     `check_embedding_ctx_length=False` envía texto y no tokens de tiktoken, que TEI no acepta.
@@ -159,14 +183,20 @@ def crear_embeddings(api_key: str | None = None) -> EmbeddingsQwen:
         logger.error("Certificado CA no válido para los embeddings: %s", problema)
         raise ErrorBaseDocumental(problema)
     return EmbeddingsQwen(
-        base_url=EMBEDDINGS_BASE_URL,
+        base_url=(base_url or EMBEDDINGS_BASE_URL).strip(),
         api_key=(api_key or EMBEDDINGS_API_KEY).strip() or "EMPTY",
-        model=EMBEDDINGS_MODEL,
+        model=embedding_model or EMBEDDINGS_MODEL,
         check_embedding_ctx_length=False,
         chunk_size=BATCH_SIZE,
         max_retries=1,
         timeout=120,
-        instruccion_consulta=EMBEDDINGS_QUERY_INSTRUCTION,
+        instruccion_consulta=(
+            EMBEDDINGS_QUERY_INSTRUCTION
+            if query_instruction is None
+            else query_instruction
+        ),
+        http_client=cliente_http(),
+        http_async_client=cliente_http_async(),
     )
 
 
@@ -178,12 +208,14 @@ def crear_cliente_chroma() -> chromadb.ClientAPI:
     )
 
 
-def existe_base() -> bool:
+def existe_base(collection_name: str | None = None) -> bool:
     """Indica si existe la colección documental en fragmentos con al menos un registro."""
     if not CHROMA_DB_PATH.is_dir():
         return False
     try:
-        coleccion = crear_cliente_chroma().get_collection(COLLECTION_NAME)
+        coleccion = crear_cliente_chroma().get_collection(
+            collection_name or COLLECTION_NAME
+        )
     except NotFoundError:
         return False
     if coleccion.count() == 0:
@@ -197,20 +229,44 @@ def existe_base() -> bool:
     return True
 
 
-def abrir_coleccion(api_key: str | None = None, con_embeddings: bool = True) -> Chroma:
+def nombre_coleccion_sesion(session_id: str) -> str:
+    """Nombre de colección Chroma estable y aislado para una sesión de Streamlit."""
+    sufijo = hashlib.sha256(session_id.encode()).hexdigest()[:24]
+    return f"speclab_{sufijo}"
+
+
+def abrir_coleccion(
+    api_key: str | None = None,
+    con_embeddings: bool = True,
+    *,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+    collection_name: str | None = None,
+) -> Chroma:
     """Devuelve el almacén vectorial de la colección; falla si la base no está indexada.
 
     Con `con_embeddings=False` no se crea el cliente de embeddings: sirve para leer metadatos e
     id sin ninguna petición al servidor TEI. Esa forma no puede buscar.
     """
-    if not existe_base():
+    nombre = collection_name or COLLECTION_NAME
+    if not existe_base(nombre):
         mensaje = "No hay base documental. Ejecuta desde la raíz: uv run python src/indexador.py"
         logger.error(mensaje)
         raise ErrorBaseDocumental(mensaje)
     return Chroma(
         client=crear_cliente_chroma(),
-        collection_name=COLLECTION_NAME,
-        embedding_function=crear_embeddings(api_key) if con_embeddings else None,
+        collection_name=nombre,
+        embedding_function=(
+            crear_embeddings(
+                api_key,
+                base_url=base_url,
+                embedding_model=embedding_model,
+                query_instruction=query_instruction,
+            )
+            if con_embeddings
+            else None
+        ),
     )
 
 
@@ -397,7 +453,12 @@ def tema_cubierto(tema: str, documentos: list[Document]) -> bool:
 
 
 def _buscar(
-    coleccion: Chroma, consulta: str, k: int, filtro: dict[str, str] | None = None
+    coleccion: Chroma,
+    consulta: str,
+    k: int,
+    filtro: dict[str, str] | None = None,
+    *,
+    base_url: str | None = None,
 ) -> list[Document]:
     """Busca los k fragmentos más cercanos, añadiendo `puntuacion` cuando el espacio es coseno.
 
@@ -424,10 +485,10 @@ def _buscar(
     except openai.APIError as error:
         logger.error(
             "Fallo al consultar el servidor de embeddings (url=%s)",
-            EMBEDDINGS_BASE_URL,
+            base_url or EMBEDDINGS_BASE_URL,
             exc_info=True,
         )
-        raise traducir_error_openai(error) from error
+        raise traducir_error_openai(error, base_url=base_url) from error
 
     documentos: list[Document] = []
     for documento, puntuacion in pares:
@@ -437,24 +498,28 @@ def _buscar(
     return documentos
 
 
-def traducir_error_openai(error: Exception) -> ErrorBaseDocumental:
+def traducir_error_openai(
+    error: Exception, *, base_url: str | None = None
+) -> ErrorBaseDocumental:
     """Convierte un error del cliente de embeddings en un ErrorBaseDocumental legible."""
+    url = base_url or EMBEDDINGS_BASE_URL
     if isinstance(error, ErrorBaseDocumental):
         return error
     if isinstance(error, openai.APITimeoutError):
         return ErrorBaseDocumental(
-            f"El servidor de embeddings no respondió a tiempo en {EMBEDDINGS_BASE_URL}."
+            f"El servidor de embeddings no respondió a tiempo en {url}."
         )
     if isinstance(error, openai.APIConnectionError):
         if es_error_certificado(error):
             return ErrorBaseDocumental(MENSAJE_CERTIFICADO)
         return ErrorBaseDocumental(
-            f"El servidor de embeddings no es accesible en {EMBEDDINGS_BASE_URL}. Revisa "
-            "EMBEDDINGS_BASE_URL y que el servidor TEI esté en marcha."
+            f"El servidor de embeddings no es accesible en {url}. Revisa la URL y que "
+            "el servicio de embeddings esté disponible."
         )
     if isinstance(error, openai.APIStatusError):
         return ErrorBaseDocumental(
-            f"El servidor de embeddings respondió con un error HTTP {error.status_code}."
+            f"El servidor de embeddings en {url} respondió con un error HTTP "
+            f"{error.status_code}."
         )
     return ErrorBaseDocumental(f"Error al consultar el servidor de embeddings: {error}")
 
@@ -520,7 +585,15 @@ def formatear_contexto(
 
 
 def buscar_fragmentos(
-    consulta: str, k: int | None = None, cache: dict[str, list[Document]] | None = None
+    consulta: str,
+    k: int | None = None,
+    cache: dict[str, list[Document]] | None = None,
+    api_key: str | None = None,
+    *,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+    collection_name: str | None = None,
 ) -> list[Document]:
     """Busca los k fragmentos más relevantes de una consulta, con la caché compartida.
 
@@ -528,8 +601,25 @@ def buscar_fragmentos(
     cliente de embeddings. Lanza ErrorBaseDocumental si no hay base o el servidor no responde.
     """
     limite = SEARCH_K if k is None else k
-    coleccion = abrir_coleccion(None, con_embeddings=False)
-    buscador = _Buscador(None, limite, cache, id_coleccion(coleccion))
+    nombre = collection_name or COLLECTION_NAME
+    coleccion = abrir_coleccion(
+        api_key,
+        con_embeddings=False,
+        base_url=base_url,
+        embedding_model=embedding_model,
+        query_instruction=query_instruction,
+        collection_name=nombre,
+    )
+    buscador = _Buscador(
+        api_key,
+        limite,
+        cache,
+        id_coleccion(coleccion),
+        base_url,
+        embedding_model,
+        query_instruction,
+        nombre,
+    )
     return buscador.buscar(consulta)
 
 
@@ -600,6 +690,11 @@ def recuperar_contexto(
     k: int | None = None,
     cache: dict[str, list[Document]] | None = None,
     max_caracteres: int | None = None,
+    *,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+    collection_name: str | None = None,
 ) -> ResultadoRecuperacion:
     """Ejecuta las consultas, elige fragmentos por turnos entre temas y calcula la cobertura.
 
@@ -611,8 +706,25 @@ def recuperar_contexto(
     (presupuesto calculado a partir de la ventana de contexto del modelo).
     """
     limite = SEARCH_K if k is None else k
-    coleccion = abrir_coleccion(api_key, con_embeddings=False)
-    buscador = _Buscador(api_key, limite, cache, id_coleccion(coleccion))
+    nombre = collection_name or COLLECTION_NAME
+    coleccion = abrir_coleccion(
+        api_key,
+        con_embeddings=False,
+        base_url=base_url,
+        embedding_model=embedding_model,
+        query_instruction=query_instruction,
+        collection_name=nombre,
+    )
+    buscador = _Buscador(
+        api_key,
+        limite,
+        cache,
+        id_coleccion(coleccion),
+        base_url,
+        embedding_model,
+        query_instruction,
+        nombre,
+    )
 
     documentos_por_tema: dict[str, list[Document]] = {}
     primeras: dict[str, str] = {}

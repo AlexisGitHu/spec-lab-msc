@@ -14,6 +14,7 @@ import ssl
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import httpx2
 from dotenv import load_dotenv
 
 RAIZ: Path = next(
@@ -122,6 +123,30 @@ def problema_certificado() -> str | None:
     except ssl.SSLError as error:
         return f"El certificado {ruta} no se puede cargar: {error}"
     return None
+
+
+def certificado_httpx() -> str | bool:
+    """Devuelve la configuración TLS para los clientes HTTP compartidos."""
+    valor = os.environ.get("SSL_CERT_FILE", "").strip()
+    return valor or False
+
+
+def cliente_http() -> httpx2.Client:
+    """Crea un cliente HTTP síncrono con la política TLS configurada."""
+    certificado = certificado_httpx()
+    return httpx2.Client(
+        verify=certificado,
+        trust_env=bool(certificado),
+    )
+
+
+def cliente_http_async() -> httpx2.AsyncClient:
+    """Crea un cliente HTTP asíncrono con la política TLS configurada."""
+    certificado = certificado_httpx()
+    return httpx2.AsyncClient(
+        verify=certificado,
+        trust_env=bool(certificado),
+    )
 
 
 def es_error_certificado(error: BaseException) -> bool:
