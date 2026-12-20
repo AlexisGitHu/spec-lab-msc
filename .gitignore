@@ -1,0 +1,21 @@
+# Entorno y credenciales
+.venv/
+.streamlit/secrets.toml
+internal.env
+# Base vectorial generada por indexador.py
+chroma_db/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Registro
+logs/
+
+# Certificados
+certs/*.crt
+
+# Sistema
+.DS_Store

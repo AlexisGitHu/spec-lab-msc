@@ -26,6 +26,8 @@ from rag import (
     CHROMA_DB_PATH,
     COLLECTION_NAME,
     EMBEDDINGS_BASE_URL,
+    EMBEDDINGS_MODEL,
+    EMBEDDINGS_QUERY_INSTRUCTION,
     EmbeddingsQwen,
     ErrorBaseDocumental,
     crear_cliente_chroma,
@@ -144,16 +146,26 @@ def _cargar_fragmentos(archivos: list[Path]) -> list[Document]:
     return fragmentos
 
 
-def _preparar_embeddings(api_key: str) -> EmbeddingsQwen:
+def _preparar_embeddings(
+    api_key: str,
+    base_url: str,
+    embedding_model: str,
+    query_instruction: str | None,
+) -> EmbeddingsQwen:
     """Crea los embeddings y comprueba la conexión antes de tocar la base."""
     try:
-        embeddings = crear_embeddings(api_key)
+        embeddings = crear_embeddings(
+            api_key,
+            base_url=base_url,
+            embedding_model=embedding_model,
+            query_instruction=query_instruction,
+        )
         embeddings.embed_query("prueba de conexión")
     except (ErrorBaseDocumental, openai.APIError) as error:
         logger.error(
             "Sin conexión utilizable con el servidor de embeddings", exc_info=True
         )
-        mensaje = traducir_error_openai(error)
+        mensaje = traducir_error_openai(error, base_url=base_url)
         raise RuntimeError(f"{mensaje} No se ha modificado la base.") from error
     return embeddings
 
@@ -163,13 +175,30 @@ def _contar(numero: int, singular: str, plural: str) -> str:
     return f"{numero} {singular if numero == 1 else plural}"
 
 
-def indexar() -> None:
+def indexar(
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    embedding_model: str | None = None,
+    query_instruction: str | None = None,
+    collection_name: str | None = None,
+) -> None:
     """Carga los Markdown, los divide en fragmentos, los indexa y muestra lo almacenado."""
     configurar_registro()
     inicio = time.perf_counter()
 
     # 1. Obtenemos la clave del servidor de embeddings (TEI normalmente no la exige).
-    api_key = os.getenv("EMBEDDINGS_API_KEY", "EMPTY").strip() or "EMPTY"
+    clave_embeddings = (
+        os.getenv("EMBEDDINGS_API_KEY", "EMPTY") if api_key is None else api_key
+    ).strip() or "EMPTY"
+    url_embeddings = base_url or EMBEDDINGS_BASE_URL
+    modelo_embeddings = embedding_model or EMBEDDINGS_MODEL
+    nombre_coleccion = collection_name or COLLECTION_NAME
+    instruccion_consulta = (
+        EMBEDDINGS_QUERY_INSTRUCTION
+        if query_instruction is None
+        else query_instruction
+    )
 
     # 2. Cargamos los Markdown y los dividimos en fragmentos.
     archivos = sorted(
@@ -188,20 +217,24 @@ def indexar() -> None:
     )
 
     # 3. Configuramos embeddings e indexamos en lotes.
-    embeddings = _preparar_embeddings(api_key)
-    logger.info("Conexión con TEI comprobada (url=%s)", EMBEDDINGS_BASE_URL)
+    embeddings = _preparar_embeddings(
+        clave_embeddings, url_embeddings, modelo_embeddings, instruccion_consulta
+    )
+    logger.info(
+        "Conexión con el servidor de embeddings comprobada (url=%s)", url_embeddings
+    )
 
     # Indexamos. Previamente borramos la colección en caso de que exista.
     cliente = crear_cliente_chroma()
     try:
-        cliente.delete_collection(COLLECTION_NAME)
-        logger.info("Colección %s borrada para reindexar", COLLECTION_NAME)
+        cliente.delete_collection(nombre_coleccion)
+        logger.info("Colección %s borrada para reindexar", nombre_coleccion)
     except NotFoundError:
-        logger.info("La colección %s no existía; se crea", COLLECTION_NAME)
+        logger.info("La colección %s no existía; se crea", nombre_coleccion)
 
     almacen = Chroma(
         client=cliente,
-        collection_name=COLLECTION_NAME,
+        collection_name=nombre_coleccion,
         embedding_function=embeddings,
         collection_metadata={"hnsw:space": "cosine"},
     )
@@ -223,7 +256,7 @@ def indexar() -> None:
         print(f"Lote {numero}/{lotes}: {len(lote)} fragmentos indexados")
 
     # 4. Comprobamos y mostramos lo guardado en ChromaDB.
-    coleccion = cliente.get_collection(COLLECTION_NAME)
+    coleccion = cliente.get_collection(nombre_coleccion)
     registros = coleccion.count()
     if registros != len(fragmentos):
         raise RuntimeError(
@@ -240,7 +273,7 @@ def indexar() -> None:
     print(
         f"Indexados {_contar(registros, 'fragmento', 'fragmentos')} de "
         f"{_contar(ficheros, 'fichero', 'ficheros')} en {CHROMA_DB_PATH} "
-        f"(colección {COLLECTION_NAME})"
+        f"(colección {nombre_coleccion})"
     )
     for area in areas:
         pares = sorted(

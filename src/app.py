@@ -8,8 +8,11 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from html import escape
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import streamlit as st
 from langchain_core.language_models import BaseChatModel
@@ -65,8 +68,10 @@ from rag import ErrorBaseDocumental
 configurar_registro()
 logger = logging.getLogger("app")
 
-LLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://localhost:8000/v1")
-LLM_API_KEY = os.getenv("VLLM_API_KEY", "EMPTY")
+OPENAI_BASE_URL_DEFAULT = "https://api.openai.com/v1"
+EMBEDDING_MODEL_DEFAULT = os.getenv(
+    "EMBEDDINGS_MODEL", "text-embedding-3-small"
+)
 MODELOS = [m.strip() for m in os.getenv("VLLM_MODEL", "").split(",") if m.strip()]
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.2"))
 
@@ -109,11 +114,11 @@ MENSAJE_DOCUMENTO_VIGENTE = (
     "Se habilita la última versión guardada de `documento_tecnico.md`."
 )
 MENSAJE_SIN_MODELO = (
-    "Configura la URL del servidor vLLM y el modelo en la barra lateral"
+    "Selecciona un modelo de chat disponible en la barra lateral"
 )
 MENSAJE_SIN_BASE = (
-    "No hay base documental y no se ha podido crear automáticamente: {motivo} Revisa que el "
-    "servidor de embeddings (EMBEDDINGS_BASE_URL) esté en marcha y vuelve a intentarlo."
+    "No se ha podido preparar la base documental: {motivo} Revisa la URL, la clave y el modelo "
+    "de embeddings y vuelve a intentarlo."
 )
 MENSAJE_ERROR_INESPERADO = (
     "Ha ocurrido un error inesperado. Consulta el registro (logs/speclab.log) para ver el "
@@ -133,33 +138,48 @@ MENSAJE_DOCUMENTO_INESPERADO = (
 )
 
 
+@dataclass
+class _EstadoIndexacion:
+    cerrojo: threading.Lock = field(default_factory=threading.Lock)
+    colecciones_listas: set[str] = field(default_factory=set)
+
+
 @st.cache_resource
-def _cerrojo_indexacion() -> threading.Lock:
-    """Cerrojo compartido por todas las sesiones para no indexar dos veces a la vez."""
-    return threading.Lock()
+def _estado_indexacion() -> _EstadoIndexacion:
+    """Estado compartido por todas las sesiones de este proceso de Streamlit."""
+    return _EstadoIndexacion()
 
 
 def asegurar_base_documental(reintentar: bool = False) -> bool:
-    """Comprueba que existe la base documental y, si no, indexa el corpus automáticamente.
+    """Construye la colección aislada de esta sesión una vez.
 
-    Se llama al iniciar la app. Si la indexación falla (por ejemplo, el servidor de embeddings
-    no responde), la app sigue funcionando: la conversación y el PRD no necesitan el corpus. No
-    se reintenta en cada interacción; solo al generar el documento técnico (reintentar=True).
+    Si falla la indexación, conserva el aviso para que la pantalla inicial permita reintentarlo.
     """
     estado = st.session_state
     if estado.base_lista:
         return True
     if estado.aviso_base and not reintentar:
         return False
-    with _cerrojo_indexacion():
-        if rag.existe_base():
+    nombre_coleccion = estado.coleccion_rag
+    if not nombre_coleccion or not estado.api_base_url or not estado.api_key:
+        estado.aviso_base = "Introduce la URL y la clave de OpenAI antes de indexar."
+        return False
+    indexacion = _estado_indexacion()
+    with indexacion.cerrojo:
+        if nombre_coleccion in indexacion.colecciones_listas:
             estado.base_lista, estado.aviso_base = True, None
             return True
         with st.status(
-            "Preparando la base documental: indexando el corpus..."
+            "Conectando con OpenAI e indexando el corpus..."
         ) as progreso:
             try:
-                indexar()
+                indexar(
+                    api_key=estado.api_key,
+                    base_url=estado.api_base_url,
+                    embedding_model=estado.embedding_model,
+                    query_instruction="",
+                    collection_name=nombre_coleccion,
+                )
             except (RuntimeError, ErrorBaseDocumental) as error:
                 logger.error(
                     "No se ha podido indexar el corpus automáticamente", exc_info=True
@@ -181,7 +201,8 @@ def asegurar_base_documental(reintentar: bool = False) -> bool:
             progreso.update(
                 label="Base documental lista", state="complete", expanded=False
             )
-    logger.info("Base documental creada automáticamente al iniciar")
+        indexacion.colecciones_listas.add(nombre_coleccion)
+    logger.info("Base documental creada para la sesión")
     estado.base_lista, estado.aviso_base = True, None
     return True
 
@@ -219,10 +240,94 @@ def iniciar_estado() -> None:
         "modelos_disponibles": [],
         "base_lista": False,
         "aviso_base": None,
+        "api_base_url": None,
+        "api_key": None,
+        "embedding_model": None,
+        "coleccion_rag": None,
+        "id_sesion_rag": uuid4().hex,
         "motivo_sin_llm": None,
     }
     for clave, valor in valores.items():
         st.session_state.setdefault(clave, valor)
+
+
+def validar_url_openai(valor: str) -> str | None:
+    """Acepta solo el endpoint HTTPS oficial para no enviar claves a hosts arbitrarios."""
+    try:
+        url = urlsplit(valor.strip())
+        puerto = url.port
+    except ValueError:
+        return None
+    if (
+        url.scheme != "https"
+        or url.hostname != "api.openai.com"
+        or puerto is not None
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or url.path.rstrip("/") not in ("", "/v1")
+    ):
+        return None
+    return "https://api.openai.com/v1"
+
+
+def solicitar_credenciales_openai() -> bool:
+    """Pide credenciales por sesión, indexa su colección y habilita el resto de la app."""
+    estado = st.session_state
+    if estado.base_lista and estado.api_base_url and estado.api_key:
+        return True
+
+    st.subheader("Conectar con OpenAI")
+    st.write(
+        "Introduce tus credenciales. Se usarán para indexar el corpus y, después, para el chat. "
+        "La clave solo se mantiene en esta sesión."
+    )
+    with st.form("configuracion_openai"):
+        url_ingresada = st.text_input(
+            "OpenAI API URL",
+            value=estado.api_base_url or OPENAI_BASE_URL_DEFAULT,
+            key="openai_url_inicial",
+        )
+        clave_ingresada = st.text_input(
+            "OpenAI API key",
+            value=estado.api_key or "",
+            type="password",
+            key="openai_clave_inicial",
+        )
+        modelo_embeddings = st.text_input(
+            "Embedding model",
+            value=estado.embedding_model or EMBEDDING_MODEL_DEFAULT,
+            key="openai_modelo_embeddings",
+            help="Model ID used to create and search this session's Chroma collection.",
+        )
+        enviado = st.form_submit_button("Conectar e indexar")
+
+    if enviado:
+        url_validada = validar_url_openai(url_ingresada)
+        if url_validada is None:
+            st.error("Usa la URL oficial https://api.openai.com/v1.")
+            return False
+        if not clave_ingresada.strip():
+            st.error("La clave de OpenAI no puede estar vacía.")
+            return False
+        if not modelo_embeddings.strip():
+            st.error("Indica el ID del modelo de embeddings.")
+            return False
+
+        estado.api_base_url = url_validada
+        estado.api_key = clave_ingresada.strip()
+        estado.embedding_model = modelo_embeddings.strip()
+        if not estado.coleccion_rag:
+            estado.coleccion_rag = rag.nombre_coleccion_sesion(
+                estado.id_sesion_rag
+            )
+        if asegurar_base_documental(reintentar=True):
+            st.rerun()
+        st.error(estado.aviso_base or "No se ha podido preparar la base documental.")
+    elif estado.aviso_base:
+        st.error(estado.aviso_base)
+    return False
 
 
 def estado_documento(documento: object, pendiente: bool, obsoleto: bool) -> str:
@@ -260,14 +365,12 @@ def ultima_pregunta_asistente() -> str:
     )
 
 
-def configurar_barra_lateral() -> BaseChatModel | None:
+def configurar_barra_lateral(url: str, clave: str) -> BaseChatModel | None:
     """Muestra la configuración, el estado de la sesión y devuelve el cliente del modelo."""
     with st.sidebar:
-        st.subheader("Modelo (vLLM)")
-        url = st.text_input("URL del servidor", value=LLM_BASE_URL, key="url_servidor")
-        clave = st.text_input(
-            "Clave de API", value=LLM_API_KEY, type="password", key="clave_servidor"
-        )
+        st.subheader("OpenAI")
+        st.text_input("URL", value=url, disabled=True)
+        st.text_input("API key", value=clave, type="password", disabled=True)
         if st.button("Consultar modelos"):
             try:
                 st.session_state.modelos_disponibles = listar_modelos(url, clave)
@@ -670,7 +773,14 @@ def generar_documento_guardado(llm: BaseChatModel) -> None:
             )
         estado.write(f"Consultando el corpus ({len(consultas)} consultas)...")
         recuperacion = rag.recuperar_contexto(
-            consultas, cache=st.session_state.cache_rag, max_caracteres=max_caracteres
+            consultas,
+            api_key=st.session_state.api_key,
+            cache=st.session_state.cache_rag,
+            max_caracteres=max_caracteres,
+            base_url=st.session_state.api_base_url,
+            embedding_model=st.session_state.embedding_model,
+            query_instruction="",
+            collection_name=st.session_state.coleccion_rag,
         )
         estado.write(
             f"Contexto: {recuperacion.fragmentos} fragmentos de {len(recuperacion.fuentes)} "
@@ -932,7 +1042,16 @@ def procesar_mensaje(
                 destino = detectar_fase(texto, historial, fase, llm)
             if destino == "ninguna":
                 flujo = responder_conversacion_stream(
-                    texto, historial, fase, llm, cache=st.session_state.cache_rag
+                    texto,
+                    historial,
+                    fase,
+                    llm,
+                    cache=st.session_state.cache_rag,
+                    api_key=st.session_state.api_key,
+                    base_url=st.session_state.api_base_url,
+                    embedding_model=st.session_state.embedding_model,
+                    query_instruction="",
+                    collection_name=st.session_state.coleccion_rag,
                 )
                 respuesta = mostrar_respuesta_conversacion(flujo)
                 registrar_respuesta(fase, texto, pregunta_previa, respuesta)
@@ -1012,13 +1131,18 @@ def mostrar_pestana_documento(llm: BaseChatModel | None) -> None:
 
 
 iniciar_estado()
+if not solicitar_credenciales_openai():
+    st.stop()
+
 # Zona fija para mensajes que aparecen solo en algunas ejecuciones (indexación y avisos). Al ser
 # siempre el mismo contenedor, los elementos de debajo conservan su posición entre ejecuciones y
 # Streamlit no deja copias atenuadas de las pestañas mientras responde el modelo.
 zona_superior = st.container()
 with zona_superior:
     asegurar_base_documental()
-llm = configurar_barra_lateral()
+llm = configurar_barra_lateral(
+    st.session_state.api_base_url, st.session_state.api_key
+)
 with zona_superior:
     mostrar_avisos()
 columna_principal, columna_flujo = st.columns([5, 1], gap="large")
