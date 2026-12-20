@@ -386,9 +386,23 @@ def configurar_barra_lateral(url: str, clave: str) -> BaseChatModel | None:
             modelo = st.selectbox("Modelo", opciones, key="modelo_seleccionado")
         else:
             modelo = st.text_input("Nombre del modelo", key="modelo_libre")
-        temperatura = st.slider(
-            "Temperatura", 0.0, 1.0, TEMPERATURE, 0.1, key="temperatura"
+        temperatura = st.session_state.setdefault(
+            "temperatura_aplicada", TEMPERATURE
         )
+        with st.form("configuracion_temperatura"):
+            temperatura_pendiente = st.slider(
+                "Temperatura",
+                0.0,
+                1.0,
+                temperatura,
+                0.1,
+                key="temperatura_pendiente",
+                help="Ajusta el valor y aplícalo antes de iniciar la siguiente generación.",
+            )
+            aplicar_temperatura = st.form_submit_button("Aplicar temperatura")
+        if aplicar_temperatura:
+            st.session_state.temperatura_aplicada = temperatura_pendiente
+            st.rerun()
 
         st.session_state.motivo_sin_llm = None
         llm: BaseChatModel | None = None
