@@ -27,8 +27,6 @@ dev = [
 [tool.uv]
 # Proyecto de aplicación: no se empaqueta ni se publica.
 package = false
-# Versión de uv con la que se mantiene el proyecto (ver install.sh).
-required-version = "==0.13.13"
 
 [tool.ruff]
 line-length = 100
